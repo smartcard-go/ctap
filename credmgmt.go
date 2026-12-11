@@ -3,6 +3,8 @@ package ctap
 import (
 	"context"
 	"errors"
+
+	"github.com/fxamacker/cbor/v2"
 )
 
 // CredentialMetadata holds CTAP 2.1 credential storage counts.
@@ -13,10 +15,13 @@ type CredentialMetadata struct {
 
 // DiscoverableCredential describes one stored discoverable credential (passkey).
 type DiscoverableCredential struct {
-	RP           RelyingParty         `json:"rp"`
-	User         UserEntity           `json:"user"`
-	CredentialID CredentialDescriptor `json:"credential_id"`
-	CredProtect  uint                 `json:"cred_protect,omitempty"`
+	RP                RelyingParty         `json:"rp"`
+	User              UserEntity           `json:"user"`
+	CredentialID      CredentialDescriptor `json:"credential_id"`
+	PublicKey         *COSEKey             `json:"public_key,omitempty"`
+	CredProtect       uint                 `json:"cred_protect,omitempty"`
+	LargeBlobKey      []byte               `json:"large_blob_key,omitempty"`
+	ThirdPartyPayment bool                 `json:"third_party_payment,omitempty"`
 }
 
 func (c *Client) credMgmtCmd(ctx context.Context) (byte, error) {
@@ -90,10 +95,28 @@ func (c *Client) ListCredentials(ctx context.Context, token *PINToken) ([]Discov
 	}
 
 	type credResp struct {
-		User         UserEntity           `cbor:"6,keyasint"`
-		CredentialID CredentialDescriptor `cbor:"7,keyasint"`
-		TotalCreds   uint                 `cbor:"9,keyasint"`
-		CredProtect  uint                 `cbor:"10,keyasint,omitempty"`
+		User              UserEntity           `cbor:"6,keyasint"`
+		CredentialID      CredentialDescriptor `cbor:"7,keyasint"`
+		PublicKey         cbor.RawMessage      `cbor:"8,keyasint,omitempty"`
+		TotalCreds        uint                 `cbor:"9,keyasint"`
+		CredProtect       uint                 `cbor:"10,keyasint,omitempty"`
+		LargeBlobKey      []byte               `cbor:"11,keyasint,omitempty"`
+		ThirdPartyPayment bool                 `cbor:"12,keyasint,omitempty"`
+	}
+	toCred := func(rp RelyingParty, r credResp) DiscoverableCredential {
+		var pk *COSEKey
+		if len(r.PublicKey) > 0 {
+			pk, _ = ParseCOSEKey(r.PublicKey)
+		}
+		return DiscoverableCredential{
+			RP:                rp,
+			User:              r.User,
+			CredentialID:      r.CredentialID,
+			PublicKey:         pk,
+			CredProtect:       r.CredProtect,
+			LargeBlobKey:      r.LargeBlobKey,
+			ThirdPartyPayment: r.ThirdPartyPayment,
+		}
 	}
 	var all []DiscoverableCredential
 	for _, rp := range rps {
@@ -111,23 +134,13 @@ func (c *Client) ListCredentials(ctx context.Context, token *PINToken) ([]Discov
 		}, &firstCred); err != nil {
 			return nil, err
 		}
-		all = append(all, DiscoverableCredential{
-			RP:           rp,
-			User:         firstCred.User,
-			CredentialID: firstCred.CredentialID,
-			CredProtect:  firstCred.CredProtect,
-		})
+		all = append(all, toCred(rp, firstCred))
 		for i := uint(1); i < firstCred.TotalCreds; i++ {
 			var nextCred credResp
 			if err := c.callCBOR(ctx, cmd, map[int]any{1: uint(0x05)}, &nextCred); err != nil {
 				return nil, err
 			}
-			all = append(all, DiscoverableCredential{
-				RP:           rp,
-				User:         nextCred.User,
-				CredentialID: nextCred.CredentialID,
-				CredProtect:  nextCred.CredProtect,
-			})
+			all = append(all, toCred(rp, nextCred))
 		}
 	}
 	return all, nil

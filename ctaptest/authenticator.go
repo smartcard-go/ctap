@@ -883,8 +883,22 @@ func (a *Authenticator) rpEntry(rpID string, withTotal bool) map[int]any {
 
 func credEntry(cr *storedCred, total uint, withTotal bool) map[int]any {
 	m := map[int]any{
-		6: map[string]any{"id": cr.userID, "name": cr.userName, "displayName": cr.displayName},
-		7: map[string]any{"type": "public-key", "id": cr.credID},
+		6:  map[string]any{"id": cr.userID, "name": cr.userName, "displayName": cr.displayName},
+		7:  map[string]any{"type": "public-key", "id": cr.credID},
+		10: uint(1),
+	}
+	if cr.priv != nil {
+		x := make([]byte, 32)
+		y := make([]byte, 32)
+		cr.priv.PublicKey.X.FillBytes(x)
+		cr.priv.PublicKey.Y.FillBytes(y)
+		m[8] = map[int]any{
+			1:  ctap.COSEKeyTypeEC2,
+			3:  -7, // ES256
+			-1: ctap.COSECurveP256,
+			-2: x,
+			-3: y,
+		}
 	}
 	if withTotal {
 		m[9] = total
