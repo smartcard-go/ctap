@@ -312,15 +312,22 @@ func (k *COSEKey) Verify(message, signature []byte) error {
 	if err != nil {
 		return err
 	}
+	return verifyWithPublicKey(k.Algorithm, pub, message, signature)
+}
+
+func verifyWithPublicKey(alg int, pub crypto.PublicKey, message, signature []byte) error {
 	switch p := pub.(type) {
 	case ed25519.PublicKey:
+		if alg != 0 && alg != COSEAlgEdDSA && alg != COSEAlgEd25519 {
+			return fmt.Errorf("ctap: incompatible Ed25519 COSE algorithm %d", alg)
+		}
 		if !ed25519.Verify(p, message, signature) {
 			return errors.New("ctap: invalid Ed25519 signature")
 		}
 		return nil
 	case *ecdsa.PublicKey:
 		var digest []byte
-		switch k.Algorithm {
+		switch alg {
 		case COSEAlgES256, COSEAlgESP256:
 			h := sha256.Sum256(message)
 			digest = h[:]
@@ -330,16 +337,28 @@ func (k *COSEKey) Verify(message, signature []byte) error {
 		case COSEAlgES512, COSEAlgESP512:
 			h := sha512.Sum512(message)
 			digest = h[:]
+		case 0:
+			switch p.Curve {
+			case elliptic.P384():
+				h := sha512.Sum384(message)
+				digest = h[:]
+			case elliptic.P521():
+				h := sha512.Sum512(message)
+				digest = h[:]
+			default:
+				h := sha256.Sum256(message)
+				digest = h[:]
+			}
 		default:
-			return fmt.Errorf("ctap: unsupported ECDSA algorithm %d", k.Algorithm)
+			return fmt.Errorf("ctap: unsupported ECDSA algorithm %d", alg)
 		}
 		if !ecdsa.VerifyASN1(p, digest, signature) {
 			return errors.New("ctap: invalid ECDSA signature")
 		}
 		return nil
 	case *rsa.PublicKey:
-		switch k.Algorithm {
-		case COSEAlgRS256:
+		switch alg {
+		case COSEAlgRS256, 0:
 			h := sha256.Sum256(message)
 			return rsa.VerifyPKCS1v15(p, crypto.SHA256, h[:], signature)
 		case COSEAlgRS384:
@@ -358,9 +377,14 @@ func (k *COSEKey) Verify(message, signature []byte) error {
 			h := sha512.Sum512(message)
 			return rsa.VerifyPSS(p, crypto.SHA512, h[:], signature, nil)
 		default:
-			return fmt.Errorf("ctap: unsupported RSA algorithm %d", k.Algorithm)
+			return fmt.Errorf("ctap: unsupported RSA algorithm %d", alg)
 		}
 	case *mldsa.PublicKey:
+		switch alg {
+		case 0, COSEAlgMLDSA44, COSEAlgMLDSA65, COSEAlgMLDSA87:
+		default:
+			return fmt.Errorf("ctap: unsupported ML-DSA COSE algorithm %d", alg)
+		}
 		// RFC 9964 §2: ML-DSA in COSE/WebAuthn uses empty context string.
 		return mldsa.Verify(p, message, signature, nil)
 	default:

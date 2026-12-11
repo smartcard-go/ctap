@@ -20,6 +20,7 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"math/big"
 	"sync"
@@ -45,6 +46,9 @@ type storedCred struct {
 	mldsaPriv         *mldsa.PrivateKey
 	signCount         uint32
 	hmacSecret        []byte
+	credProtect       uint
+	largeBlobKey      []byte
+	credBlob          []byte
 	thirdPartyPayment bool
 }
 
@@ -64,13 +68,16 @@ type Authenticator struct {
 	kaKey           *ecdh.PrivateKey
 	attCert         *x509.Certificate
 	attKey          *ecdsa.PrivateKey
+	selfAttest      bool
 
 	pin               []byte
 	pinRetries        int
 	uvRetries         int
 	uvCountSincePIN   uint
+	uvEnabled         bool
 	minPINLen         uint
 	maxPINLen         uint
+	minPINLenRPIDs    []string
 	forcePINChange    bool
 	alwaysUV          bool
 	enterpriseAttest  bool
@@ -89,8 +96,14 @@ type Authenticator struct {
 	largeBlob         []byte
 	winkCount         int
 	selectCount       int
+	lockCount         int
 	emitKeepAlive     bool
 	usePreviewOpcodes bool
+
+	// NFC keep-alive simulation (SW=9100 before SW=9000).
+	nfcKeepAliveCount int
+	nfcKeepAliveLeft  int
+	nfcPendingResp    []byte
 
 	// Enumeration cursors.
 	enumRPs     []string
@@ -112,14 +125,22 @@ type Authenticator struct {
 // New returns a virtual CTAP 1.0 / 2.0 / 2.1 / 2.3 authenticator with one
 // pre-seeded discoverable credential (github.com/alice) and valid empty large-blob storage.
 func New() *Authenticator {
+	aaguid := []byte{0x2f, 0xc0, 0x57, 0x9f, 0x81, 0x13, 0x47, 0xea, 0xb1, 0x16, 0xbb, 0x5a, 0x8d, 0xb9, 0x20, 0x2a}
+	aaguidASN1, _ := asn1.Marshal(aaguid)
 	ka, _ := ecdh.P256().GenerateKey(rand.Reader)
 	attKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	attTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "ctaptest Attestation"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(48 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ctaptest Attestation", OrganizationalUnit: []string{"Authenticator Attestation"}},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtraExtensions: []pkix.Extension{{
+			Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 45724, 1, 1, 4},
+			Value: aaguidASN1,
+		}},
 	}
 	attDER, _ := x509.CreateCertificate(rand.Reader, attTmpl, attTmpl, &attKey.PublicKey, attKey)
 	attCert, _ := x509.ParseCertificate(attDER)
@@ -138,10 +159,12 @@ func New() *Authenticator {
 	_, _ = rand.Read(storeState[:])
 	seedHMAC := make([]byte, 32)
 	_, _ = rand.Read(seedHMAC)
+	seedLBK := make([]byte, 32)
+	_, _ = rand.Read(seedLBK)
 
 	return &Authenticator{
 		versions:         []string{ctap.VersionU2FV2, ctap.VersionFIDO20, ctap.VersionFIDO21Pre, ctap.VersionFIDO21, ctap.VersionFIDO23},
-		aaguid:           []byte{0x2f, 0xc0, 0x57, 0x9f, 0x81, 0x13, 0x47, 0xea, 0xb1, 0x16, 0xbb, 0x5a, 0x8d, 0xb9, 0x20, 0x2a},
+		aaguid:           aaguid,
 		firmwareVersion:  0x050800,
 		kaKey:            ka,
 		attCert:          attCert,
@@ -160,16 +183,18 @@ func New() *Authenticator {
 		largeBlob:        initBlob,
 		emitKeepAlive:    true,
 		creds: []*storedCred{{
-			rpID:        "github.com",
-			rpName:      "GitHub",
-			rpIDHash:    bytes.Clone(rpHash[:]),
-			userID:      []byte{0x01, 0x02, 0x03, 0x04},
-			userName:    "alice",
-			displayName: "Alice",
-			credID:      []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02},
-			alg:         ctap.COSEAlgES256,
-			ecdsaPriv:   seedKey,
-			hmacSecret:  seedHMAC,
+			rpID:         "github.com",
+			rpName:       "GitHub",
+			rpIDHash:     bytes.Clone(rpHash[:]),
+			userID:       []byte{0x01, 0x02, 0x03, 0x04},
+			userName:     "alice",
+			displayName:  "Alice",
+			credID:       []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02},
+			alg:          ctap.COSEAlgES256,
+			ecdsaPriv:    seedKey,
+			hmacSecret:   seedHMAC,
+			credProtect:  1,
+			largeBlobKey: seedLBK,
 		}},
 	}
 }
@@ -224,6 +249,35 @@ func (a *Authenticator) SelectCount() int {
 	return a.selectCount
 }
 
+// LockCount returns how many times CTAPHID_LOCK was called.
+func (a *Authenticator) LockCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lockCount
+}
+
+// SetUVEnabled configures whether built-in user verification (options.uv) is active.
+func (a *Authenticator) SetUVEnabled(v bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.uvEnabled = v
+}
+
+// SetSelfAttestation configures whether packed MakeCredential uses self-attestation instead of x5c.
+func (a *Authenticator) SetSelfAttestation(v bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.selfAttest = v
+}
+
+// SetNFCKeepAliveCount configures how many SW=9100 keep-alive responses ISO7816Responder
+// emits before returning SW=9000 for CTAP2 CBOR commands.
+func (a *Authenticator) SetNFCKeepAliveCount(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.nfcKeepAliveCount = n
+}
+
 // HIDHandler returns a [hidtest.PacketHandler] speaking full 64-byte CTAPHID framing.
 func (a *Authenticator) HIDHandler() hidtest.PacketHandler {
 	return func(pkt []byte) ([][]byte, error) {
@@ -267,6 +321,10 @@ func (a *Authenticator) HIDHandler() hidtest.PacketHandler {
 		case 0x81: // CTAPHID_PING
 			return frameHID(cid, 0x81, payload), nil
 
+		case 0x84: // CTAPHID_LOCK
+			a.lockCount++
+			return frameHID(cid, 0x84, nil), nil
+
 		case 0x88: // CTAPHID_WINK
 			a.winkCount++
 			return frameHID(cid, 0x88, nil), nil
@@ -309,7 +367,30 @@ func (a *Authenticator) ISO7816Responder() func([]byte) ([]byte, error) {
 			return []byte{0x6A, 0x82}, nil
 		}
 		if cmd.CLA == 0x80 && cmd.INS == 0x10 {
-			return append(a.handleCBOR(cmd.Data), 0x90, 0x00), nil
+			resp := a.handleCBOR(cmd.Data)
+			if a.nfcKeepAliveCount > 0 {
+				a.nfcKeepAliveLeft = a.nfcKeepAliveCount - 1
+				a.nfcPendingResp = resp
+				return []byte{byte(ctap.KeepAliveUPNeeded), 0x91, 0x00}, nil
+			}
+			return append(resp, 0x90, 0x00), nil
+		}
+		if cmd.CLA == 0x80 && cmd.INS == 0x11 {
+			if cmd.P1 == 0x11 {
+				a.nfcKeepAliveLeft = 0
+				a.nfcPendingResp = nil
+				return []byte{ctap.StatusKeepAliveCancel, 0x90, 0x00}, nil
+			}
+			if a.nfcKeepAliveLeft > 0 {
+				a.nfcKeepAliveLeft--
+				return []byte{byte(ctap.KeepAliveUPNeeded), 0x91, 0x00}, nil
+			}
+			if a.nfcPendingResp != nil {
+				resp := a.nfcPendingResp
+				a.nfcPendingResp = nil
+				return append(resp, 0x90, 0x00), nil
+			}
+			return []byte{0x6F, 0x00}, nil
 		}
 		return a.handleAPDU(raw), nil
 	}
@@ -482,6 +563,7 @@ func (a *Authenticator) handleCBOR(data []byte) []byte {
 
 func (a *Authenticator) doGetInfo() (byte, any) {
 	rem := uint(100 - len(a.creds))
+	uvOn := a.uvEnabled || len(a.bioTemplates) > 0
 	opts := map[string]bool{
 		"rk":                    true,
 		"up":                    true,
@@ -493,7 +575,7 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 		"setMinPINLength":       true,
 		"largeBlobs":            true,
 		"ep":                    a.enterpriseAttest,
-		"uv":                    len(a.bioTemplates) > 0,
+		"uv":                    uvOn,
 	}
 	if a.usePreviewOpcodes {
 		opts["credentialMgmtPreview"] = true
@@ -504,7 +586,7 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 	}
 	m := map[int]any{
 		1:  a.versions,
-		2:  []string{"credProtect", "hmac-secret", "hmac-secret-mc", "largeBlobKey", "minPinLength", "pinComplexityPolicy", "thirdPartyPayment"},
+		2:  []string{"credProtect", "credBlob", "hmac-secret", "hmac-secret-mc", "largeBlobKey", "minPinLength", "pinComplexityPolicy", "thirdPartyPayment"},
 		3:  a.aaguid,
 		4:  opts,
 		5:  uint(6144),
@@ -524,6 +606,7 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 		12: a.forcePINChange,
 		13: a.minPINLen,
 		14: a.firmwareVersion,
+		15: uint(32),
 		16: uint(16),
 		19: map[string]uint{"FIPS-CMVP-2": 2},
 		20: rem,
@@ -555,6 +638,7 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	if err := cbor.Unmarshal(payload, &req); err != nil {
 		return ctap.StatusInvalidCBOR, nil
 	}
+	clientDataHash := asBytes(req[1])
 	rpMap, _ := req[2].(map[any]any)
 	userMap, _ := req[3].(map[any]any)
 	rpID, _ := rpMap["id"].(string)
@@ -606,6 +690,27 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		}
 		extOut["hmac-secret-mc"] = encOut
 	}
+	credProtect := uint(1)
+	if v := asUint(extIn["credProtect"]); v >= 1 && v <= 3 {
+		credProtect = v
+		extOut["credProtect"] = credProtect
+	}
+	var largeBlobKey []byte
+	if v, ok := extIn["largeBlobKey"].(bool); ok && v {
+		largeBlobKey = make([]byte, 32)
+		_, _ = rand.Read(largeBlobKey)
+	}
+	var credBlob []byte
+	if b, ok := extIn["credBlob"].([]byte); ok && len(b) > 0 {
+		if len(b) > 32 {
+			return ctap.StatusRequestTooLarge, nil
+		}
+		credBlob = bytes.Clone(b)
+		extOut["credBlob"] = true
+	}
+	if v, ok := extIn["minPinLength"].(bool); ok && v {
+		extOut["minPinLength"] = a.minPINLen
+	}
 	thirdPartyPayment := false
 	if v, ok := extIn["thirdPartyPayment"].(bool); ok && v {
 		thirdPartyPayment = true
@@ -625,6 +730,9 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		credID:            credID,
 		alg:               alg,
 		hmacSecret:        hmacKey,
+		credProtect:       credProtect,
+		largeBlobKey:      largeBlobKey,
+		credBlob:          credBlob,
 		thirdPartyPayment: thirdPartyPayment,
 	}
 	if err := cr.generateKey(); err != nil {
@@ -668,19 +776,59 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		authData.Write(extBytes)
 	}
 
-	var attStmt any = map[string]any{}
-	if attFmt == "compound" {
+	signed := append(bytes.Clone(authData.Bytes()), clientDataHash...)
+	digestAtt := sha256.Sum256(signed)
+	attSig, _ := ecdsa.SignASN1(rand.Reader, a.attKey, digestAtt[:])
+
+	var attStmt any
+	switch attFmt {
+	case "none":
+		attStmt = map[string]any{}
+	case "fido-u2f":
+		if cr.ecdsaPriv != nil && cr.ecdsaPriv.Curve == elliptic.P256() {
+			x := make([]byte, 32)
+			y := make([]byte, 32)
+			cr.ecdsaPriv.PublicKey.X.FillBytes(x)
+			cr.ecdsaPriv.PublicKey.Y.FillBytes(y)
+			var u2fToSign bytes.Buffer
+			u2fToSign.WriteByte(0x00)
+			u2fToSign.Write(rpHash[:])
+			u2fToSign.Write(clientDataHash)
+			u2fToSign.Write(credID)
+			u2fToSign.WriteByte(0x04)
+			u2fToSign.Write(x)
+			u2fToSign.Write(y)
+			u2fDigest := sha256.Sum256(u2fToSign.Bytes())
+			u2fSig, _ := ecdsa.SignASN1(rand.Reader, a.attKey, u2fDigest[:])
+			attStmt = map[string]any{"x5c": [][]byte{a.attCert.Raw}, "sig": u2fSig}
+		} else {
+			attFmt = "packed"
+			attStmt = map[string]any{"alg": ctap.COSEAlgES256, "x5c": [][]byte{a.attCert.Raw}, "sig": attSig}
+		}
+	case "compound":
+		selfSig, _ := cr.sign(signed)
 		attStmt = []map[string]any{
-			{"fmt": "packed", "attStmt": map[string]any{"alg": ctap.COSEAlgES256, "sig": []byte{0x01}}},
-			{"fmt": "packed", "attStmt": map[string]any{"alg": ctap.COSEAlgMLDSA65, "sig": []byte{0x02}}},
+			{"fmt": "packed", "attStmt": map[string]any{"alg": ctap.COSEAlgES256, "x5c": [][]byte{a.attCert.Raw}, "sig": attSig}},
+			{"fmt": "packed", "attStmt": map[string]any{"alg": cr.alg, "sig": selfSig}},
+		}
+	default: // "packed"
+		if a.selfAttest {
+			selfSig, _ := cr.sign(signed)
+			attStmt = map[string]any{"alg": cr.alg, "sig": selfSig}
+		} else {
+			attStmt = map[string]any{"alg": ctap.COSEAlgES256, "x5c": [][]byte{a.attCert.Raw}, "sig": attSig}
 		}
 	}
 
-	return ctap.StatusOK, map[int]any{
+	resp := map[int]any{
 		1: attFmt,
 		2: authData.Bytes(),
 		3: attStmt,
 	}
+	if len(largeBlobKey) > 0 {
+		resp[5] = largeBlobKey
+	}
+	return ctap.StatusOK, resp
 }
 
 func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
@@ -691,12 +839,28 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 	rpID, _ := req[1].(string)
 	clientDataHash := asBytes(req[2])
 
+	var allowSet map[string]bool
+	if allowRaw, ok := req[3].([]any); ok && len(allowRaw) > 0 {
+		allowSet = make(map[string]bool, len(allowRaw))
+		for _, item := range allowRaw {
+			if m, ok := item.(map[any]any); ok {
+				if id := asBytes(m["id"]); len(id) > 0 {
+					allowSet[string(id)] = true
+				}
+			}
+		}
+	}
+
 	var matched *storedCred
 	for _, cr := range a.creds {
-		if cr.rpID == rpID {
-			matched = cr
-			break
+		if cr.rpID != rpID {
+			continue
 		}
+		if allowSet != nil && !allowSet[string(cr.credID)] {
+			continue
+		}
+		matched = cr
+		break
 	}
 	if matched == nil {
 		return ctap.StatusNoCredentials, nil
@@ -714,6 +878,9 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 			return status, nil
 		}
 		extOut["hmac-secret"] = encOut
+	}
+	if v, ok := extIn["credBlob"].(bool); ok && v && len(matched.credBlob) > 0 {
+		extOut["credBlob"] = matched.credBlob
 	}
 
 	flags := ctap.FlagUP
@@ -738,13 +905,17 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 		return ctap.StatusOther, nil
 	}
 
-	return ctap.StatusOK, map[int]any{
+	resp := map[int]any{
 		1: map[string]any{"type": "public-key", "id": matched.credID},
 		2: authData.Bytes(),
 		3: sig,
 		4: map[string]any{"id": matched.userID, "name": matched.userName, "displayName": matched.displayName},
 		5: uint(1),
 	}
+	if len(matched.largeBlobKey) > 0 {
+		resp[7] = matched.largeBlobKey
+	}
+	return ctap.StatusOK, resp
 }
 
 func (a *Authenticator) doClientPIN(payload []byte) (byte, any) {
@@ -1087,6 +1258,14 @@ func (a *Authenticator) doConfig(payload []byte) (byte, any) {
 			if v, ok := sub[uint64(1)]; ok {
 				a.minPINLen = asUint(v)
 			}
+			if rawIDs, ok := sub[uint64(2)].([]any); ok {
+				a.minPINLenRPIDs = nil
+				for _, item := range rawIDs {
+					if s, ok := item.(string); ok {
+						a.minPINLenRPIDs = append(a.minPINLenRPIDs, s)
+					}
+				}
+			}
 			if v, ok := sub[uint64(3)].(bool); ok {
 				a.forcePINChange = v
 			}
@@ -1165,14 +1344,28 @@ func (a *Authenticator) rpEntry(rpID string, withTotal bool) map[int]any {
 	return m
 }
 
+// MinPINLenRPIDs returns the configured minPinLengthRPIDs stored by authenticatorConfig.
+func (a *Authenticator) MinPINLenRPIDs() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.minPINLenRPIDs...)
+}
+
 func credEntry(cr *storedCred, total uint, withTotal bool) map[int]any {
+	cp := cr.credProtect
+	if cp == 0 {
+		cp = 1
+	}
 	m := map[int]any{
 		6:  map[string]any{"id": cr.userID, "name": cr.userName, "displayName": cr.displayName},
 		7:  map[string]any{"type": "public-key", "id": cr.credID},
-		10: uint(1),
+		10: cp,
 	}
 	if pk := cr.cosePublicKeyMap(); pk != nil {
 		m[8] = pk
+	}
+	if len(cr.largeBlobKey) > 0 {
+		m[11] = cr.largeBlobKey
 	}
 	if cr.thirdPartyPayment {
 		m[12] = true

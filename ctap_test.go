@@ -10,6 +10,7 @@ import (
 	"github.com/smartcard-go/ctap/ctaptest"
 	"github.com/smartcard-go/hid"
 	"github.com/smartcard-go/hid/hidtest"
+	"github.com/smartcard-go/pcsc"
 	"github.com/smartcard-go/pcsc/pcsctest"
 )
 
@@ -529,5 +530,210 @@ func TestPQC_MLDSA_AndCompoundAttestation(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("ParseCOSEAlg(%q) = (%d, %v), want %d", name, got, err, want)
 		}
+	}
+}
+
+func TestCTAP_Verification_LargeBlobs_And_NFCKeepAlive(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Test NFC SW=9100 keep-alive polling via pcsctest.
+	authNFC := ctaptest.New()
+	authNFC.SetNFCKeepAliveCount(3)
+	pcscSvc := pcsctest.Use(t)
+	pcscSvc.AddReader("NFC Reader", &pcsctest.Card{Respond: authNFC.ISO7816Responder()})
+
+	nfcDevs, err := ctap.Discover(ctx, ctap.DiscoverOptions{Transport: ctap.TransportNFC})
+	if err != nil || len(nfcDevs) != 1 {
+		t.Fatalf("Discover(NFC) = (%+v, %v)", nfcDevs, err)
+	}
+	nfcClient, err := ctap.OpenDescriptor(ctx, nfcDevs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nfcClient.Close() }()
+
+	if _, err := nfcClient.GetInfo(ctx); err != nil {
+		t.Fatalf("GetInfo over NFC with SW=9100 keep-alives failed: %v", err)
+	}
+
+	// Verify NFCTransport SetKeepAlive directly + cancellation on SW=9100.
+	authNFC2 := ctaptest.New()
+	authNFC2.SetNFCKeepAliveCount(100)
+	pcscSvc.AddReader("NFC Cancel Reader", &pcsctest.Card{Respond: authNFC2.ISO7816Responder()})
+	conn2, err := pcsc.Reader("NFC Cancel Reader").Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn2.Close() }()
+	var kaCalls int
+	err = conn2.Transact(ctx, func(tx *pcsc.Tx) error {
+		trNFC, err := ctap.SelectISO7816(ctx, tx)
+		if err != nil {
+			return err
+		}
+		trNFC.SetKeepAlive(func(st ctap.KeepAliveStatus) {
+			if st == ctap.KeepAliveUPNeeded {
+				kaCalls++
+			}
+		})
+		trNFC.SetPollInterval(1_000_000) // 1ms
+		c2 := ctap.New(trNFC)
+		cancelCtx, cancel := context.WithTimeout(ctx, 20*1_000_000)
+		defer cancel()
+		_, err = c2.GetInfo(cancelCtx)
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected context timeout during prolonged SW=9100")
+	}
+	if kaCalls == 0 {
+		t.Fatal("expected NFCTransport OnKeepAlive callback during SW=9100")
+	}
+
+	// 2. Test USB HID CTAPHID_LOCK, PIN Unicode NFC normalization, ConfigureMinPINLength,
+	// encrypted per-credential Large Blobs, and VerifyAttestation across all formats!
+	authHID := ctaptest.New()
+	authHID.SetUVEnabled(true)
+	hidSvc := hidtest.Use(t)
+	hidSvc.AddDevice(hid.DeviceInfo{
+		Path:      "/dev/hidraw-verify",
+		UsagePage: hid.UsagePageFIDO,
+		Usage:     hid.UsageFIDO,
+		Product:   "Verify Authenticator",
+	}, authHID.HIDHandler())
+
+	dev, err := hid.Open("/dev/hidraw-verify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidTr, err := ctap.OpenHID(ctx, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hidTr.Lock(ctx, 2); err != nil || authHID.LockCount() != 1 {
+		t.Fatalf("Lock = (%v, count=%d)", err, authHID.LockCount())
+	}
+	if err := hidTr.Lock(ctx, 0); err != nil {
+		t.Fatalf("Lock(0): %v", err)
+	}
+	client := ctap.New(hidTr)
+	defer func() { _ = client.Close() }()
+
+	// NFD "cafe\u0301!" vs NFC "caf\u00e9!" must verify identically after SetPIN!
+	nfdPIN := []byte("cafe\u0301!")
+	nfcPIN := []byte("caf\u00e9!")
+	if err := client.SetPIN(ctx, nfdPIN); err != nil {
+		t.Fatalf("SetPIN(NFD): %v", err)
+	}
+	tok, err := client.GetPINToken(ctx, nfcPIN,
+		ctap.PermMakeCredential|ctap.PermGetAssertion|ctap.PermCredentialManagement|ctap.PermLargeBlobWrite|ctap.PermAuthenticatorConfig, "")
+	if err != nil {
+		t.Fatalf("GetPINToken(NFC) failed after SetPIN(NFD): %v", err)
+	}
+	defer tok.Clear()
+
+	// ConfigureMinPINLength combines minLen + rpIDs + complexity!
+	enforce := true
+	if err := client.ConfigureMinPINLength(ctx, tok, ctap.MinPINLengthConfig{
+		MinPINLength:      6,
+		RPIDs:             []string{"corp.example"},
+		ForceChange:       true,
+		EnforceComplexity: &enforce,
+	}); err != nil {
+		t.Fatalf("ConfigureMinPINLength: %v", err)
+	}
+	if rpids := authHID.MinPINLenRPIDs(); len(rpids) != 1 || rpids[0] != "corp.example" {
+		t.Fatalf("MinPINLenRPIDs = %v, want [corp.example]", rpids)
+	}
+
+	// VerifyAttestation across none, packed (x5c + self), fido-u2f, and compound (ECDSA + ML-DSA)!
+	for _, fmtName := range []string{"none", "packed", "fido-u2f", "compound"} {
+		cdh := sha256.Sum256([]byte("verify-" + fmtName))
+		alg := ctap.COSEAlgES256
+		if fmtName == "compound" {
+			alg = ctap.COSEAlgMLDSA65
+		}
+		mc, err := client.MakeCredential(ctx, ctap.MakeCredentialRequest{
+			ClientDataHash:               cdh[:],
+			RP:                           ctap.RelyingParty{ID: fmtName + ".example"},
+			User:                         ctap.UserEntity{ID: []byte("u-" + fmtName), Name: fmtName},
+			PubKeyCredParams:             []ctap.PubKeyCredParam{{Type: "public-key", Alg: alg}},
+			AttestationFormatsPreference: []string{fmtName},
+			Options:                      map[string]bool{"rk": true},
+			PinToken:                     tok,
+			Extensions: map[string]any{
+				"largeBlobKey": true,
+				"credBlob":     []byte("secret-blob-" + fmtName),
+			},
+		})
+		if err != nil {
+			t.Fatalf("MakeCredential(%s): %v", fmtName, err)
+		}
+		res, err := ctap.VerifyAttestation(mc, cdh[:])
+		if err != nil {
+			t.Fatalf("VerifyAttestation(%s): %v", fmtName, err)
+		}
+		if res.Format != fmtName {
+			t.Fatalf("VerifyAttestation(%s).Format = %q", fmtName, res.Format)
+		}
+
+		// Check largeBlobKey & credBlob extensions end-to-end on the compound/ML-DSA cred!
+		if fmtName == "compound" {
+			if len(mc.LargeBlobKey) != 32 {
+				t.Fatalf("expected 32-byte LargeBlobKey, got %d", len(mc.LargeBlobKey))
+			}
+			secretPayload := []byte("confidential per-credential large blob payload!")
+			if err := client.SetLargeBlobForKey(ctx, tok, mc.LargeBlobKey, secretPayload); err != nil {
+				t.Fatalf("SetLargeBlobForKey: %v", err)
+			}
+			gotPayload, err := client.GetLargeBlobForKey(ctx, mc.LargeBlobKey)
+			if err != nil || !bytes.Equal(gotPayload, secretPayload) {
+				t.Fatalf("GetLargeBlobForKey = (%q, %v), want %q", gotPayload, err, secretPayload)
+			}
+			if err := client.DeleteLargeBlobForKey(ctx, tok, mc.LargeBlobKey); err != nil {
+				t.Fatalf("DeleteLargeBlobForKey: %v", err)
+			}
+			if _, err := client.GetLargeBlobForKey(ctx, mc.LargeBlobKey); err != ctap.ErrNotFound {
+				t.Fatalf("GetLargeBlobForKey after delete = %v, want ErrNotFound", err)
+			}
+
+			// VerifyAssertion against parsed AuthData COSEKey and check credBlob output!
+			ad, _ := ctap.ParseAuthData(mc.AuthData)
+			aCDH := sha256.Sum256([]byte("assert-compound"))
+			asserts, err := client.GetAssertion(ctx, ctap.GetAssertionRequest{
+				RPID:           fmtName + ".example",
+				ClientDataHash: aCDH[:],
+				Extensions:     map[string]any{"credBlob": true},
+			})
+			if err != nil || len(asserts) != 1 {
+				t.Fatalf("GetAssertion: %v", err)
+			}
+			if err := ctap.VerifyAssertion(&asserts[0], ad.CredentialPublicKey, fmtName+".example", aCDH[:]); err != nil {
+				t.Fatalf("VerifyAssertion(ML-DSA-65): %v", err)
+			}
+			aad, _ := ctap.ParseAuthData(asserts[0].AuthData)
+			if gotCB, _ := aad.Extensions["credBlob"].([]byte); string(gotCB) != "secret-blob-compound" {
+				t.Fatalf("credBlob = %q, want secret-blob-compound", gotCB)
+			}
+		}
+	}
+
+	// Self-attestation test!
+	authHID.SetSelfAttestation(true)
+	cdhSelf := sha256.Sum256([]byte("verify-self"))
+	mcSelf, err := client.MakeCredential(ctx, ctap.MakeCredentialRequest{
+		ClientDataHash:               cdhSelf[:],
+		RP:                           ctap.RelyingParty{ID: "self.example"},
+		User:                         ctap.UserEntity{ID: []byte("u-self"), Name: "self"},
+		PubKeyCredParams:             []ctap.PubKeyCredParam{{Type: "public-key", Alg: ctap.COSEAlgEdDSA}},
+		AttestationFormatsPreference: []string{"packed"},
+		PinToken:                     tok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resSelf, err := ctap.VerifyAttestation(mcSelf, cdhSelf[:])
+	if err != nil || resSelf.Type != "self" {
+		t.Fatalf("VerifyAttestation(self) = (%+v, %v)", resSelf, err)
 	}
 }

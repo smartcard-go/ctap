@@ -156,6 +156,18 @@ func (t *HIDTransport) Wink(ctx context.Context) error {
 	return err
 }
 
+// Lock acquires an exclusive CTAPHID channel lock for up to seconds (max 10s;
+// 0 releases the lock early) via CTAPHID_LOCK (0x84).
+func (t *HIDTransport) Lock(ctx context.Context, seconds byte) error {
+	if seconds > 10 {
+		return fmt.Errorf("ctap: CTAPHID_LOCK duration %ds exceeds maximum 10s", seconds)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, err := t.exchange(ctx, t.cid, ctapHIDCmdLock, []byte{seconds})
+	return err
+}
+
 // Close closes the underlying [hid.Device].
 func (t *HIDTransport) Close() error {
 	return t.dev.Close()

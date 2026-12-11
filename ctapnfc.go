@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/smartcard-go/iso7816"
 )
@@ -13,8 +14,10 @@ import (
 // NFCTransport speaks CTAP1 (U2F) and CTAP2 (CBOR) over ISO/IEC 7816-4
 // (NFC or CCID smart card readers via smartcard-go/iso7816).
 type NFCTransport struct {
-	ch     *iso7816.Channel
-	closer io.Closer
+	ch           *iso7816.Channel
+	closer       io.Closer
+	onKeepAlive  func(KeepAliveStatus)
+	pollInterval time.Duration
 }
 
 // SelectISO7816 selects the FIDO/CTAP application (A0 00 00 06 47 2F 00 01) on
@@ -29,13 +32,23 @@ func SelectISO7816(ctx context.Context, t iso7816.Transmitter, opts ...iso7816.O
 		}
 		return nil, fmt.Errorf("ctap: select FIDO applet: %w", err)
 	}
-	return &NFCTransport{ch: ch}, nil
+	return &NFCTransport{ch: ch, pollInterval: 100 * time.Millisecond}, nil
 }
 
 // SetCloser attaches an optional io.Closer (such as a *pcsc.Conn) released when Close is called.
 func (t *NFCTransport) SetCloser(c io.Closer) { t.closer = c }
 
-// SendCBOR implements [Transport] using ISO 7816-4 NFCCTAP_MSG (CLA=0x80 INS=0x10).
+// SetKeepAlive registers a callback invoked when an ISO 7816-4 authenticator
+// returns SW=9100 keep-alive status updates during long-running operations.
+func (t *NFCTransport) SetKeepAlive(fn func(KeepAliveStatus)) { t.onKeepAlive = fn }
+
+// SetPollInterval overrides the polling interval for NFCCTAP_GETRESPONSE (default 100ms).
+func (t *NFCTransport) SetPollInterval(d time.Duration) { t.pollInterval = d }
+
+const statusNFCKeepAlive iso7816.Status = 0x9100
+
+// SendCBOR implements [Transport] using ISO 7816-4 NFCCTAP_MSG (CLA=0x80 INS=0x10)
+// and automatic NFCCTAP_GETRESPONSE (INS=0x11) keep-alive polling on SW=9100.
 func (t *NFCTransport) SendCBOR(ctx context.Context, cmd byte, payload []byte) ([]byte, error) {
 	data := make([]byte, 1+len(payload))
 	data[0] = cmd
@@ -48,10 +61,48 @@ func (t *NFCTransport) SendCBOR(ctx context.Context, cmd byte, payload []byte) (
 		Data: data,
 		Ne:   iso7816.MaxNe,
 	})
-	if err != nil {
+	if err == nil {
+		return resp.Data, nil
+	}
+	st, isISO := errors.AsType[iso7816.Status](err)
+	if !isISO || st != statusNFCKeepAlive {
 		return nil, fmt.Errorf("ctap: NFC CBOR 0x%02X: %w", cmd, err)
 	}
-	return resp.Data, nil
+
+	interval := t.pollInterval
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+	for {
+		if t.onKeepAlive != nil {
+			ks := KeepAliveProcessing
+			if len(resp.Data) >= 1 {
+				ks = KeepAliveStatus(resp.Data[0])
+			}
+			t.onKeepAlive(ks)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			// Best-effort CTAP 2.1 §11.3.4 cancel (NFCCTAP_GETRESPONSE P1=0x11).
+			_, _ = t.ch.Send(context.Background(), iso7816.Command{
+				CLA: 0x80, INS: 0x11, P1: 0x11, P2: 0x00, Ne: iso7816.MaxNe,
+			})
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		resp, err = t.ch.Send(ctx, iso7816.Command{
+			CLA: 0x80, INS: 0x11, P1: 0x00, P2: 0x00, Ne: iso7816.MaxNe,
+		})
+		if err == nil {
+			return resp.Data, nil
+		}
+		st, isISO = errors.AsType[iso7816.Status](err)
+		if !isISO || st != statusNFCKeepAlive {
+			return nil, fmt.Errorf("ctap: NFC CBOR 0x%02X: %w", cmd, err)
+		}
+	}
 }
 
 // SendAPDU implements [Transport] for CTAP1 / FIDO U2F raw APDUs over ISO 7816-4.

@@ -41,18 +41,30 @@ func (c *Client) ToggleAlwaysUV(ctx context.Context, token *PINToken) error {
 	return nil
 }
 
-// SetMinPINLength configures the minimum PIN length, allowed RP IDs, and
-// optional forceChangePin (CTAP 2.1 authenticatorConfig subcommand 0x03).
-func (c *Client) SetMinPINLength(ctx context.Context, token *PINToken, minLen uint, rpIDs []string, forceChange bool) error {
+// MinPINLengthConfig configures authenticatorConfig setMinPINLength (0x03).
+type MinPINLengthConfig struct {
+	MinPINLength      uint
+	RPIDs             []string
+	ForceChange       bool
+	EnforceComplexity *bool // CTAP 2.2/2.3 pinComplexityPolicy (param 0x04)
+}
+
+// ConfigureMinPINLength applies minimum PIN length, allowed RP IDs,
+// forceChangePin, and/or CTAP 2.3 PIN complexity policy in a single
+// authenticatorConfig (0x03) call.
+func (c *Client) ConfigureMinPINLength(ctx context.Context, token *PINToken, cfg MinPINLengthConfig) error {
 	sub := map[int]any{}
-	if minLen > 0 {
-		sub[1] = minLen
+	if cfg.MinPINLength > 0 {
+		sub[1] = cfg.MinPINLength
 	}
-	if len(rpIDs) > 0 {
-		sub[2] = rpIDs
+	if len(cfg.RPIDs) > 0 {
+		sub[2] = cfg.RPIDs
 	}
-	if forceChange {
+	if cfg.ForceChange {
 		sub[3] = true
+	}
+	if cfg.EnforceComplexity != nil {
+		sub[4] = *cfg.EnforceComplexity
 	}
 	subBytes, err := ctapEncMode.Marshal(sub)
 	if err != nil {
@@ -70,31 +82,24 @@ func (c *Client) SetMinPINLength(ctx context.Context, token *PINToken, minLen ui
 	return nil
 }
 
+// SetMinPINLength configures the minimum PIN length, allowed RP IDs, and
+// optional forceChangePin (CTAP 2.1 authenticatorConfig subcommand 0x03).
+func (c *Client) SetMinPINLength(ctx context.Context, token *PINToken, minLen uint, rpIDs []string, forceChange bool) error {
+	return c.ConfigureMinPINLength(ctx, token, MinPINLengthConfig{
+		MinPINLength: minLen,
+		RPIDs:        rpIDs,
+		ForceChange:  forceChange,
+	})
+}
+
 // SetPINComplexityPolicy configures minimum PIN length and CTAP 2.2/2.3
 // pinComplexityPolicy enforcement via authenticatorConfig subcommand 0x03.
 func (c *Client) SetPINComplexityPolicy(ctx context.Context, token *PINToken, minLen uint, enforceComplexity bool, forceChange bool) error {
-	sub := map[int]any{}
-	if minLen > 0 {
-		sub[1] = minLen
-	}
-	if forceChange {
-		sub[3] = true
-	}
-	sub[4] = enforceComplexity // CTAP 2.2/2.3 pinComplexityPolicy param (0x04)
-	subBytes, err := ctapEncMode.Marshal(sub)
-	if err != nil {
-		return err
-	}
-	if err := c.callCBOR(ctx, CmdAuthenticatorConfig, map[int]any{
-		1: ConfigCmdSetMinPINLength,
-		2: sub,
-		3: token.Protocol,
-		4: token.Authenticate(configAuthMessage(byte(ConfigCmdSetMinPINLength), subBytes)),
-	}, nil); err != nil {
-		return err
-	}
-	c.cachedInfo = nil
-	return nil
+	return c.ConfigureMinPINLength(ctx, token, MinPINLengthConfig{
+		MinPINLength:      minLen,
+		ForceChange:       forceChange,
+		EnforceComplexity: &enforceComplexity,
+	})
 }
 
 // EnableLongTouchForReset enables CTAP 2.3 long-touch confirmation for

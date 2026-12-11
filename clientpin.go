@@ -12,6 +12,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // CTAP 2.1 / 2.2 / 2.3 PIN/UV Auth Token permission flags (§6.5.5.7).
@@ -130,9 +132,15 @@ func (c *Client) GetUVRetries(ctx context.Context) (int, error) {
 	return resp.UVRetries, nil
 }
 
+func normalizePIN(pin []byte) []byte {
+	return norm.NFC.Bytes(pin)
+}
+
 // SetPIN sets an initial FIDO2 PIN (clientPIN subcommand 0x03).
 func (c *Client) SetPIN(ctx context.Context, newPIN []byte) error {
-	if err := c.validatePINLength(ctx, newPIN); err != nil {
+	normNew := normalizePIN(newPIN)
+	defer clear(normNew)
+	if err := c.validatePINLength(ctx, normNew); err != nil {
 		return err
 	}
 	sess, err := c.establishPINChannel(ctx)
@@ -141,7 +149,7 @@ func (c *Client) SetPIN(ctx context.Context, newPIN []byte) error {
 	}
 	defer sess.clear()
 
-	padded := padPIN(newPIN)
+	padded := padPIN(normNew)
 	defer clear(padded)
 	encNewPIN, err := sess.encrypt(padded)
 	if err != nil {
@@ -162,7 +170,11 @@ func (c *Client) SetPIN(ctx context.Context, newPIN []byte) error {
 
 // ChangePIN changes an existing FIDO2 PIN (clientPIN subcommand 0x04).
 func (c *Client) ChangePIN(ctx context.Context, oldPIN, newPIN []byte) error {
-	if err := c.validatePINLength(ctx, newPIN); err != nil {
+	normOld := normalizePIN(oldPIN)
+	defer clear(normOld)
+	normNew := normalizePIN(newPIN)
+	defer clear(normNew)
+	if err := c.validatePINLength(ctx, normNew); err != nil {
 		return err
 	}
 	sess, err := c.establishPINChannel(ctx)
@@ -171,13 +183,13 @@ func (c *Client) ChangePIN(ctx context.Context, oldPIN, newPIN []byte) error {
 	}
 	defer sess.clear()
 
-	paddedNew := padPIN(newPIN)
+	paddedNew := padPIN(normNew)
 	defer clear(paddedNew)
 	encNewPIN, err := sess.encrypt(paddedNew)
 	if err != nil {
 		return err
 	}
-	oldHash := sha256.Sum256(oldPIN)
+	oldHash := sha256.Sum256(normOld)
 	defer clear(oldHash[:])
 	encOldHash, err := sess.encrypt(oldHash[:16])
 	if err != nil {
@@ -204,13 +216,15 @@ func (c *Client) ChangePIN(ctx context.Context, oldPIN, newPIN []byte) error {
 // GetPINToken obtains a pinUvAuthToken using pin. Uses CTAP 2.1 subcommand 0x09
 // (with permissions) when supported, or falls back to CTAP 2.0 getPinToken (0x05).
 func (c *Client) GetPINToken(ctx context.Context, pin []byte, permissions uint8, rpID string) (*PINToken, error) {
+	normPIN := normalizePIN(pin)
+	defer clear(normPIN)
 	sess, err := c.establishPINChannel(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer sess.clear()
 
-	pinHash := sha256.Sum256(pin)
+	pinHash := sha256.Sum256(normPIN)
 	defer clear(pinHash[:])
 	encHash, err := sess.encrypt(pinHash[:16])
 	if err != nil {
