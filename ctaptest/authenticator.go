@@ -5,15 +5,19 @@ package ctaptest
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
@@ -35,7 +39,10 @@ type storedCred struct {
 	userName          string
 	displayName       string
 	credID            []byte
-	priv              *ecdsa.PrivateKey
+	alg               int
+	ecdsaPriv         *ecdsa.PrivateKey
+	edPriv            ed25519.PrivateKey
+	mldsaPriv         *mldsa.PrivateKey
 	signCount         uint32
 	hmacSecret        []byte
 	thirdPartyPayment bool
@@ -160,7 +167,8 @@ func New() *Authenticator {
 			userName:    "alice",
 			displayName: "Alice",
 			credID:      []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02},
-			priv:        seedKey,
+			alg:         ctap.COSEAlgES256,
+			ecdsaPriv:   seedKey,
 			hmacSecret:  seedHMAC,
 		}},
 	}
@@ -499,12 +507,19 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 		2:  []string{"credProtect", "hmac-secret", "hmac-secret-mc", "largeBlobKey", "minPinLength", "pinComplexityPolicy", "thirdPartyPayment"},
 		3:  a.aaguid,
 		4:  opts,
-		5:  uint(1200),
+		5:  uint(6144),
 		6:  []uint{2, 1},
 		7:  uint(8),
 		8:  uint(128),
 		9:  []string{"usb", "nfc", "smart-card"},
-		10: []map[string]any{{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -8}},
+		10: []map[string]any{
+			{"type": "public-key", "alg": ctap.COSEAlgES256},
+			{"type": "public-key", "alg": ctap.COSEAlgEdDSA},
+			{"type": "public-key", "alg": ctap.COSEAlgES384},
+			{"type": "public-key", "alg": ctap.COSEAlgMLDSA44},
+			{"type": "public-key", "alg": ctap.COSEAlgMLDSA65},
+			{"type": "public-key", "alg": ctap.COSEAlgMLDSA87},
+		},
 		11: uint(2048),
 		12: a.forcePINChange,
 		13: a.minPINLen,
@@ -512,7 +527,7 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 		16: uint(16),
 		19: map[string]uint{"FIPS-CMVP-2": 2},
 		20: rem,
-		22: []string{"packed", "fido-u2f", "none"},
+		22: []string{"packed", "fido-u2f", "compound", "none"},
 		23: a.uvCountSincePIN,
 		24: a.longTouchForReset,
 		26: []string{"usb", "nfc"},
@@ -548,8 +563,28 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	userName, _ := userMap["name"].(string)
 	displayName, _ := userMap["displayName"].(string)
 
+	// Negotiate COSE algorithm from pubKeyCredParams (key 4).
+	alg := ctap.COSEAlgES256
+	if rawParams, ok := req[4].([]any); ok && len(rawParams) > 0 {
+		matchedAlg := false
+		for _, item := range rawParams {
+			pm, ok := item.(map[any]any)
+			if !ok {
+				continue
+			}
+			cand := asInt(pm["alg"])
+			if isSupportedTestAlg(cand) {
+				alg = cand
+				matchedAlg = true
+				break
+			}
+		}
+		if !matchedAlg {
+			return ctap.StatusUnsupportedAlgorithm, nil
+		}
+	}
+
 	rpHash := sha256.Sum256([]byte(rpID))
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	credID := make([]byte, 16)
 	_, _ = rand.Read(credID)
 
@@ -580,7 +615,7 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		extOut["pinComplexityPolicy"] = a.pinComplexity
 	}
 
-	a.creds = append(a.creds, &storedCred{
+	cr := &storedCred{
 		rpID:              rpID,
 		rpName:            rpName,
 		rpIDHash:          bytes.Clone(rpHash[:]),
@@ -588,10 +623,14 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		userName:          userName,
 		displayName:       displayName,
 		credID:            credID,
-		priv:              priv,
+		alg:               alg,
 		hmacSecret:        hmacKey,
 		thirdPartyPayment: thirdPartyPayment,
-	})
+	}
+	if err := cr.generateKey(); err != nil {
+		return ctap.StatusUnsupportedAlgorithm, nil
+	}
+	a.creds = append(a.creds, cr)
 	_, _ = rand.Read(a.credStoreState[:])
 
 	// Pick attestation format honoring CTAP 2.2/2.3 attestationFormatsPreference (0x0B).
@@ -599,7 +638,7 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	if prefRaw, ok := req[11].([]any); ok && len(prefRaw) > 0 {
 		for _, item := range prefRaw {
 			s, _ := item.(string)
-			if s == "packed" || s == "fido-u2f" || s == "none" {
+			if s == "packed" || s == "fido-u2f" || s == "compound" || s == "none" {
 				attFmt = s
 				break
 			}
@@ -621,17 +660,7 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	authData.Write(l[:])
 	authData.Write(credID)
 
-	x := make([]byte, 32)
-	y := make([]byte, 32)
-	priv.PublicKey.X.FillBytes(x)
-	priv.PublicKey.Y.FillBytes(y)
-	coseKeyBytes, _ := cbor.Marshal(map[int]any{
-		1:  ctap.COSEKeyTypeEC2,
-		3:  -7,
-		-1: ctap.COSECurveP256,
-		-2: x,
-		-3: y,
-	})
+	coseKeyBytes, _ := cbor.Marshal(cr.cosePublicKeyMap())
 	authData.Write(coseKeyBytes)
 
 	if len(extOut) > 0 {
@@ -639,10 +668,18 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		authData.Write(extBytes)
 	}
 
+	var attStmt any = map[string]any{}
+	if attFmt == "compound" {
+		attStmt = []map[string]any{
+			{"fmt": "packed", "attStmt": map[string]any{"alg": ctap.COSEAlgES256, "sig": []byte{0x01}}},
+			{"fmt": "packed", "attStmt": map[string]any{"alg": ctap.COSEAlgMLDSA65, "sig": []byte{0x02}}},
+		}
+	}
+
 	return ctap.StatusOK, map[int]any{
 		1: attFmt,
 		2: authData.Bytes(),
-		3: map[string]any{},
+		3: attStmt,
 	}
 }
 
@@ -695,10 +732,11 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 		authData.Write(extBytes)
 	}
 
-	h := sha256.New()
-	h.Write(authData.Bytes())
-	h.Write(clientDataHash)
-	sig, _ := ecdsa.SignASN1(rand.Reader, matched.priv, h.Sum(nil))
+	msg := append(bytes.Clone(authData.Bytes()), clientDataHash...)
+	sig, err := matched.sign(msg)
+	if err != nil {
+		return ctap.StatusOther, nil
+	}
 
 	return ctap.StatusOK, map[int]any{
 		1: map[string]any{"type": "public-key", "id": matched.credID},
@@ -1133,18 +1171,8 @@ func credEntry(cr *storedCred, total uint, withTotal bool) map[int]any {
 		7:  map[string]any{"type": "public-key", "id": cr.credID},
 		10: uint(1),
 	}
-	if cr.priv != nil {
-		x := make([]byte, 32)
-		y := make([]byte, 32)
-		cr.priv.PublicKey.X.FillBytes(x)
-		cr.priv.PublicKey.Y.FillBytes(y)
-		m[8] = map[int]any{
-			1:  ctap.COSEKeyTypeEC2,
-			3:  -7, // ES256
-			-1: ctap.COSECurveP256,
-			-2: x,
-			-3: y,
-		}
+	if pk := cr.cosePublicKeyMap(); pk != nil {
+		m[8] = pk
 	}
 	if cr.thirdPartyPayment {
 		m[12] = true
@@ -1153,6 +1181,116 @@ func credEntry(cr *storedCred, total uint, withTotal bool) map[int]any {
 		m[9] = total
 	}
 	return m
+}
+
+func isSupportedTestAlg(alg int) bool {
+	switch alg {
+	case ctap.COSEAlgES256, ctap.COSEAlgESP256,
+		ctap.COSEAlgES384, ctap.COSEAlgESP384,
+		ctap.COSEAlgES512, ctap.COSEAlgESP512,
+		ctap.COSEAlgEdDSA, ctap.COSEAlgEd25519,
+		ctap.COSEAlgMLDSA44, ctap.COSEAlgMLDSA65, ctap.COSEAlgMLDSA87:
+		return true
+	default:
+		return false
+	}
+}
+
+func (cr *storedCred) generateKey() error {
+	var err error
+	switch cr.alg {
+	case ctap.COSEAlgES256, ctap.COSEAlgESP256:
+		cr.ecdsaPriv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	case ctap.COSEAlgES384, ctap.COSEAlgESP384:
+		cr.ecdsaPriv, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	case ctap.COSEAlgES512, ctap.COSEAlgESP512:
+		cr.ecdsaPriv, err = ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	case ctap.COSEAlgEdDSA, ctap.COSEAlgEd25519:
+		_, cr.edPriv, err = ed25519.GenerateKey(rand.Reader)
+	case ctap.COSEAlgMLDSA44:
+		cr.mldsaPriv, err = mldsa.GenerateKey(mldsa.MLDSA44())
+	case ctap.COSEAlgMLDSA65:
+		cr.mldsaPriv, err = mldsa.GenerateKey(mldsa.MLDSA65())
+	case ctap.COSEAlgMLDSA87:
+		cr.mldsaPriv, err = mldsa.GenerateKey(mldsa.MLDSA87())
+	default:
+		cr.alg = ctap.COSEAlgES256
+		cr.ecdsaPriv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	}
+	return err
+}
+
+func (cr *storedCred) cosePublicKeyMap() map[int]any {
+	switch {
+	case cr.ecdsaPriv != nil:
+		var crv, coordLen int
+		switch cr.ecdsaPriv.Curve {
+		case elliptic.P256():
+			crv, coordLen = ctap.COSECurveP256, 32
+		case elliptic.P384():
+			crv, coordLen = ctap.COSECurveP384, 48
+		case elliptic.P521():
+			crv, coordLen = ctap.COSECurveP521, 66
+		default:
+			return nil
+		}
+		x := make([]byte, coordLen)
+		y := make([]byte, coordLen)
+		cr.ecdsaPriv.PublicKey.X.FillBytes(x)
+		cr.ecdsaPriv.PublicKey.Y.FillBytes(y)
+		alg := cr.alg
+		if alg == 0 {
+			alg = ctap.COSEAlgES256
+		}
+		return map[int]any{
+			1:  ctap.COSEKeyTypeEC2,
+			3:  alg,
+			-1: crv,
+			-2: x,
+			-3: y,
+		}
+	case len(cr.edPriv) == ed25519.PrivateKeySize:
+		pub := cr.edPriv.Public().(ed25519.PublicKey)
+		return map[int]any{
+			1:  ctap.COSEKeyTypeOKP,
+			3:  cr.alg,
+			-1: ctap.COSECurveEd25519,
+			-2: bytes.Clone(pub),
+		}
+	case cr.mldsaPriv != nil:
+		return map[int]any{
+			1:  ctap.COSEKeyTypeAKP,
+			3:  cr.alg,
+			-1: cr.mldsaPriv.PublicKey().Bytes(),
+		}
+	default:
+		return nil
+	}
+}
+
+func (cr *storedCred) sign(msg []byte) ([]byte, error) {
+	switch {
+	case cr.ecdsaPriv != nil:
+		var digest []byte
+		switch cr.alg {
+		case ctap.COSEAlgES384, ctap.COSEAlgESP384:
+			h := sha512.Sum384(msg)
+			digest = h[:]
+		case ctap.COSEAlgES512, ctap.COSEAlgESP512:
+			h := sha512.Sum512(msg)
+			digest = h[:]
+		default:
+			h := sha256.Sum256(msg)
+			digest = h[:]
+		}
+		return ecdsa.SignASN1(rand.Reader, cr.ecdsaPriv, digest)
+	case len(cr.edPriv) == ed25519.PrivateKeySize:
+		return ed25519.Sign(cr.edPriv, msg), nil
+	case cr.mldsaPriv != nil:
+		return cr.mldsaPriv.Sign(rand.Reader, msg, crypto.Hash(0))
+	default:
+		return nil, ctap.StatusError(ctap.StatusOther)
+	}
 }
 
 func deriveKeys(ka *ecdh.PrivateKey, proto uint, rawPeer any) (hk, ak []byte, ok bool) {
@@ -1242,6 +1380,21 @@ func asUint(v any) uint {
 		return x
 	case int:
 		return uint(x)
+	default:
+		return 0
+	}
+}
+
+func asInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case uint64:
+		return int(x)
+	case uint:
+		return int(x)
 	default:
 		return 0
 	}

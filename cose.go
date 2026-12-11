@@ -5,20 +5,25 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
 	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
+	"strings"
 
 	"github.com/fxamacker/cbor/v2"
 )
 
-// COSE key types (RFC 9052 / IANA COSE Key Types).
+// COSE key types (RFC 9052 / RFC 9964 / IANA COSE Key Types).
 const (
 	COSEKeyTypeOKP = 1
 	COSEKeyTypeEC2 = 2
 	COSEKeyTypeRSA = 3
+	COSEKeyTypeAKP = 7 // Algorithm Key Pair (RFC 9964, e.g. ML-DSA)
 )
 
 // COSE elliptic curves (RFC 9053 / IANA COSE Elliptic Curves).
@@ -29,7 +34,34 @@ const (
 	COSECurveEd25519 = 6
 )
 
-// COSEKey holds a decoded CTAP2/WebAuthn COSE_Key public key (RFC 9052).
+// COSE signature algorithm identifiers (RFC 9053, RFC 9864, RFC 9964).
+const (
+	// Classical RFC 9053 algorithms.
+	COSEAlgES256 = -7
+	COSEAlgEdDSA = -8
+	COSEAlgES384 = -35
+	COSEAlgES512 = -36
+	COSEAlgPS256 = -37
+	COSEAlgPS384 = -38
+	COSEAlgPS512 = -39
+	COSEAlgRS256 = -257
+	COSEAlgRS384 = -258
+	COSEAlgRS512 = -259
+
+	// Fully-specified RFC 9864 algorithms (CTAP 2.3 Server Requirements).
+	COSEAlgESP256  = -9
+	COSEAlgEd25519 = -19
+	COSEAlgESP384  = -51
+	COSEAlgESP512  = -52
+	COSEAlgEd448   = -53
+
+	// Post-quantum FIPS 204 ML-DSA algorithms (RFC 9964 / CTAP 2.3 Server Requirements).
+	COSEAlgMLDSA44 = -48
+	COSEAlgMLDSA65 = -49
+	COSEAlgMLDSA87 = -50
+)
+
+// COSEKey holds a decoded CTAP2/WebAuthn COSE_Key public key (RFC 9052 / RFC 9964).
 type COSEKey struct {
 	Raw       []byte `json:"raw,omitempty"`
 	KeyType   int    `json:"kty"`
@@ -39,6 +71,7 @@ type COSEKey struct {
 	Y         []byte `json:"y,omitempty"`
 	N         []byte `json:"n,omitempty"`
 	E         []byte `json:"e,omitempty"`
+	Pub       []byte `json:"pub,omitempty"` // AKP (kty=7) public key bytes (label -1)
 }
 
 // ParseCOSEKey decodes a CBOR-encoded COSE_Key map.
@@ -66,6 +99,8 @@ func ParseCOSEKey(raw []byte) (*COSEKey, error) {
 	case COSEKeyTypeRSA:
 		k.N, _ = m[-1].([]byte)
 		k.E, _ = m[-2].([]byte)
+	case COSEKeyTypeAKP:
+		k.Pub, _ = m[-1].([]byte)
 	}
 	return k, nil
 }
@@ -83,32 +118,101 @@ func coseInt(v any) int {
 	}
 }
 
-// AlgorithmName returns a human-readable name for the COSE algorithm ID.
-func (k *COSEKey) AlgorithmName() string {
-	switch k.Algorithm {
-	case -7:
+// COSEAlgName returns a human-readable name for a COSE algorithm identifier.
+func COSEAlgName(alg int) string {
+	switch alg {
+	case COSEAlgES256:
 		return "ES256"
-	case -8:
+	case COSEAlgEdDSA:
 		return "EdDSA"
-	case -35:
+	case COSEAlgESP256:
+		return "ESP256"
+	case COSEAlgEd25519:
+		return "Ed25519"
+	case COSEAlgES384:
 		return "ES384"
-	case -36:
+	case COSEAlgES512:
 		return "ES512"
-	case -257:
+	case COSEAlgESP384:
+		return "ESP384"
+	case COSEAlgESP512:
+		return "ESP512"
+	case COSEAlgEd448:
+		return "Ed448"
+	case COSEAlgMLDSA44:
+		return "ML-DSA-44"
+	case COSEAlgMLDSA65:
+		return "ML-DSA-65"
+	case COSEAlgMLDSA87:
+		return "ML-DSA-87"
+	case COSEAlgRS256:
 		return "RS256"
-	case -258:
+	case COSEAlgRS384:
 		return "RS384"
-	case -259:
+	case COSEAlgRS512:
 		return "RS512"
-	case -37:
+	case COSEAlgPS256:
 		return "PS256"
-	case -38:
+	case COSEAlgPS384:
 		return "PS384"
-	case -39:
+	case COSEAlgPS512:
 		return "PS512"
 	default:
-		return strconv.Itoa(k.Algorithm)
+		return strconv.Itoa(alg)
 	}
+}
+
+// ParseCOSEAlg parses a human-readable COSE algorithm name (such as "es256",
+// "eddsa", "mldsa65", "ml-dsa-65", "esp256", "ed25519") or integer COSE ID.
+func ParseCOSEAlg(name string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(name))
+	switch s {
+	case "es256":
+		return COSEAlgES256, nil
+	case "eddsa":
+		return COSEAlgEdDSA, nil
+	case "esp256":
+		return COSEAlgESP256, nil
+	case "ed25519":
+		return COSEAlgEd25519, nil
+	case "es384":
+		return COSEAlgES384, nil
+	case "es512":
+		return COSEAlgES512, nil
+	case "esp384":
+		return COSEAlgESP384, nil
+	case "esp512":
+		return COSEAlgESP512, nil
+	case "ed448":
+		return COSEAlgEd448, nil
+	case "mldsa44", "ml-dsa-44":
+		return COSEAlgMLDSA44, nil
+	case "mldsa65", "ml-dsa-65":
+		return COSEAlgMLDSA65, nil
+	case "mldsa87", "ml-dsa-87":
+		return COSEAlgMLDSA87, nil
+	case "rs256":
+		return COSEAlgRS256, nil
+	case "rs384":
+		return COSEAlgRS384, nil
+	case "rs512":
+		return COSEAlgRS512, nil
+	case "ps256":
+		return COSEAlgPS256, nil
+	case "ps384":
+		return COSEAlgPS384, nil
+	case "ps512":
+		return COSEAlgPS512, nil
+	}
+	if n, err := strconv.Atoi(s); err == nil && n != 0 {
+		return n, nil
+	}
+	return 0, fmt.Errorf("ctap: unsupported COSE algorithm %q", name)
+}
+
+// AlgorithmName returns a human-readable name for the COSE algorithm ID.
+func (k *COSEKey) AlgorithmName() string {
+	return COSEAlgName(k.Algorithm)
 }
 
 // KeyTypeName returns a human-readable key type and curve/size description.
@@ -135,13 +239,15 @@ func (k *COSEKey) KeyTypeName() string {
 			return fmt.Sprintf("RSA-%d", len(k.N)*8)
 		}
 		return "RSA"
+	case COSEKeyTypeAKP:
+		return fmt.Sprintf("AKP (%s)", COSEAlgName(k.Algorithm))
 	default:
 		return fmt.Sprintf("kty=%d", k.KeyType)
 	}
 }
 
 // CryptoPublicKey converts k to a Go standard-library [crypto.PublicKey]
-// (ed25519.PublicKey, *ecdsa.PublicKey, or *rsa.PublicKey).
+// (ed25519.PublicKey, *ecdsa.PublicKey, *rsa.PublicKey, or *mldsa.PublicKey).
 func (k *COSEKey) CryptoPublicKey() (crypto.PublicKey, error) {
 	switch k.KeyType {
 	case COSEKeyTypeOKP:
@@ -181,7 +287,83 @@ func (k *COSEKey) CryptoPublicKey() (crypto.PublicKey, error) {
 			N: new(big.Int).SetBytes(k.N),
 			E: int(e.Int64()),
 		}, nil
+	case COSEKeyTypeAKP:
+		var params mldsa.Parameters
+		switch k.Algorithm {
+		case COSEAlgMLDSA44:
+			params = mldsa.MLDSA44()
+		case COSEAlgMLDSA65:
+			params = mldsa.MLDSA65()
+		case COSEAlgMLDSA87:
+			params = mldsa.MLDSA87()
+		default:
+			return nil, fmt.Errorf("ctap: unsupported AKP algorithm %d", k.Algorithm)
+		}
+		return mldsa.NewPublicKey(params, k.Pub)
 	default:
 		return nil, fmt.Errorf("ctap: unsupported COSE key type %d", k.KeyType)
+	}
+}
+
+// Verify verifies a WebAuthn / CTAP2 signature over message (typically
+// authData || clientDataHash) using k's public key and COSE algorithm.
+func (k *COSEKey) Verify(message, signature []byte) error {
+	pub, err := k.CryptoPublicKey()
+	if err != nil {
+		return err
+	}
+	switch p := pub.(type) {
+	case ed25519.PublicKey:
+		if !ed25519.Verify(p, message, signature) {
+			return errors.New("ctap: invalid Ed25519 signature")
+		}
+		return nil
+	case *ecdsa.PublicKey:
+		var digest []byte
+		switch k.Algorithm {
+		case COSEAlgES256, COSEAlgESP256:
+			h := sha256.Sum256(message)
+			digest = h[:]
+		case COSEAlgES384, COSEAlgESP384:
+			h := sha512.Sum384(message)
+			digest = h[:]
+		case COSEAlgES512, COSEAlgESP512:
+			h := sha512.Sum512(message)
+			digest = h[:]
+		default:
+			return fmt.Errorf("ctap: unsupported ECDSA algorithm %d", k.Algorithm)
+		}
+		if !ecdsa.VerifyASN1(p, digest, signature) {
+			return errors.New("ctap: invalid ECDSA signature")
+		}
+		return nil
+	case *rsa.PublicKey:
+		switch k.Algorithm {
+		case COSEAlgRS256:
+			h := sha256.Sum256(message)
+			return rsa.VerifyPKCS1v15(p, crypto.SHA256, h[:], signature)
+		case COSEAlgRS384:
+			h := sha512.Sum384(message)
+			return rsa.VerifyPKCS1v15(p, crypto.SHA384, h[:], signature)
+		case COSEAlgRS512:
+			h := sha512.Sum512(message)
+			return rsa.VerifyPKCS1v15(p, crypto.SHA512, h[:], signature)
+		case COSEAlgPS256:
+			h := sha256.Sum256(message)
+			return rsa.VerifyPSS(p, crypto.SHA256, h[:], signature, nil)
+		case COSEAlgPS384:
+			h := sha512.Sum384(message)
+			return rsa.VerifyPSS(p, crypto.SHA384, h[:], signature, nil)
+		case COSEAlgPS512:
+			h := sha512.Sum512(message)
+			return rsa.VerifyPSS(p, crypto.SHA512, h[:], signature, nil)
+		default:
+			return fmt.Errorf("ctap: unsupported RSA algorithm %d", k.Algorithm)
+		}
+	case *mldsa.PublicKey:
+		// RFC 9964 §2: ML-DSA in COSE/WebAuthn uses empty context string.
+		return mldsa.Verify(p, message, signature, nil)
+	default:
+		return fmt.Errorf("ctap: unsupported public key type %T", pub)
 	}
 }

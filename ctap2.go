@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+
+	"github.com/fxamacker/cbor/v2"
 )
 
 // AuthenticatorInfo holds the complete response of authenticatorGetInfo (0x04),
@@ -200,15 +203,24 @@ type MakeCredentialRequest struct {
 	HMACSecret                   *HMACSecretInput // CTAP 2.2/2.3 hmac-secret-mc extension input
 }
 
+// CompoundAttestationStatement represents one sub-statement inside a WebAuthn
+// Level 3 §8.9 "compound" attestation statement (e.g. classical + PQC).
+type CompoundAttestationStatement struct {
+	Format  string         `cbor:"fmt" json:"fmt"`
+	AttStmt map[string]any `cbor:"attStmt" json:"att_stmt"`
+}
+
 // MakeCredentialResponse holds the attestation object returned by [Client.MakeCredential].
 type MakeCredentialResponse struct {
-	Format                   string            `cbor:"1,keyasint" json:"fmt"`
-	AuthData                 []byte            `cbor:"2,keyasint" json:"auth_data"`
-	AttStmt                  map[string]any    `cbor:"3,keyasint,omitempty" json:"att_stmt,omitempty"`
-	EnterpriseAttestation    bool              `cbor:"4,keyasint,omitempty" json:"ep_att,omitempty"`
-	LargeBlobKey             []byte            `cbor:"5,keyasint,omitempty" json:"large_blob_key,omitempty"`
-	UnsignedExtensionOutputs map[string]any    `cbor:"6,keyasint,omitempty" json:"unsigned_extension_outputs,omitempty"`
-	HMACSecret               *HMACSecretOutput `cbor:"-" json:"hmac_secret,omitempty"`
+	Format                   string                         `cbor:"1,keyasint" json:"fmt"`
+	AuthData                 []byte                         `cbor:"2,keyasint" json:"auth_data"`
+	AttStmt                  map[string]any                 `cbor:"-" json:"att_stmt,omitempty"`
+	CompoundAttStmt          []CompoundAttestationStatement `cbor:"-" json:"compound_att_stmt,omitempty"`
+	AttStmtRaw               cbor.RawMessage                `cbor:"3,keyasint,omitempty" json:"-"`
+	EnterpriseAttestation    bool                           `cbor:"4,keyasint,omitempty" json:"ep_att,omitempty"`
+	LargeBlobKey             []byte                         `cbor:"5,keyasint,omitempty" json:"large_blob_key,omitempty"`
+	UnsignedExtensionOutputs map[string]any                 `cbor:"6,keyasint,omitempty" json:"unsigned_extension_outputs,omitempty"`
+	HMACSecret               *HMACSecretOutput              `cbor:"-" json:"hmac_secret,omitempty"`
 }
 
 // MakeCredential creates a new WebAuthn / FIDO2 credential (CTAP2 0x01).
@@ -219,8 +231,8 @@ func (c *Client) MakeCredential(ctx context.Context, req MakeCredentialRequest) 
 	params := req.PubKeyCredParams
 	if len(params) == 0 {
 		params = []PubKeyCredParam{
-			{Type: "public-key", Alg: -7}, // ES256
-			{Type: "public-key", Alg: -8}, // EdDSA
+			{Type: "public-key", Alg: COSEAlgES256},
+			{Type: "public-key", Alg: COSEAlgEdDSA},
 		}
 	}
 
@@ -271,6 +283,19 @@ func (c *Client) MakeCredential(ctx context.Context, req MakeCredentialRequest) 
 	var out MakeCredentialResponse
 	if err := c.callCBOR(ctx, CmdMakeCredential, m, &out); err != nil {
 		return nil, err
+	}
+	if len(out.AttStmtRaw) > 0 {
+		// WebAuthn Level 3 §8.9 "compound" encodes attStmt as a CBOR array
+		// of {fmt, attStmt} sub-statements; all other formats use a CBOR map.
+		if out.Format == "compound" || (out.AttStmtRaw[0]&0xE0) == 0x80 {
+			if err := cbor.Unmarshal(out.AttStmtRaw, &out.CompoundAttStmt); err != nil {
+				return nil, fmt.Errorf("ctap: decode compound attStmt: %w", err)
+			}
+		} else {
+			if err := cbor.Unmarshal(out.AttStmtRaw, &out.AttStmt); err != nil {
+				return nil, fmt.Errorf("ctap: decode attStmt: %w", err)
+			}
+		}
 	}
 	if hmacSess != nil {
 		hs, err := extractHMACSecret(out.AuthData, hmacSess, "hmac-secret-mc", "hmac-secret")

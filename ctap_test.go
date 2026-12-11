@@ -403,3 +403,131 @@ func TestCTAP21PreviewAutomaticFallback(t *testing.T) {
 		t.Fatalf("CTAP 2.1-PRE ListCredentials = (%+v, %v)", creds, err)
 	}
 }
+
+func TestPQC_MLDSA_AndCompoundAttestation(t *testing.T) {
+	ctx := context.Background()
+	auth := ctaptest.New()
+	hidSvc := hidtest.Use(t)
+	hidSvc.AddDevice(hid.DeviceInfo{
+		Path:      "/dev/hidraw-pqc",
+		UsagePage: hid.UsagePageFIDO,
+		Usage:     hid.UsageFIDO,
+		Product:   "PQC CTAP 2.3 Authenticator",
+	}, auth.HIDHandler())
+
+	dev, err := hid.Open("/dev/hidraw-pqc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := ctap.OpenHID(ctx, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ctap.New(tr)
+	defer func() { _ = client.Close() }()
+
+	if err := client.SetPIN(ctx, []byte("123456")); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := client.GetPINToken(ctx, []byte("123456"), ctap.PermMakeCredential|ctap.PermGetAssertion|ctap.PermCredentialManagement, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Clear()
+
+	// Verify GetInfo advertises ML-DSA algorithms and compound attestation.
+	info, err := client.GetInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasMLDSA65 bool
+	for _, a := range info.Algorithms {
+		if a.Alg == ctap.COSEAlgMLDSA65 {
+			hasMLDSA65 = true
+		}
+	}
+	if !hasMLDSA65 {
+		t.Fatalf("expected ML-DSA-65 (-49) in GetInfo algorithms: %+v", info.Algorithms)
+	}
+
+	// Test ML-DSA-44 (-48), ML-DSA-65 (-49), ML-DSA-87 (-50), plus RFC 9864 ESP256 (-9) & Ed25519 (-19).
+	cases := []struct {
+		name      string
+		alg       int
+		wantName  string
+		wantKty   int
+		wantPKLen int
+	}{
+		{"mldsa44", ctap.COSEAlgMLDSA44, "ML-DSA-44", ctap.COSEKeyTypeAKP, 1312},
+		{"mldsa65", ctap.COSEAlgMLDSA65, "ML-DSA-65", ctap.COSEKeyTypeAKP, 1952},
+		{"mldsa87", ctap.COSEAlgMLDSA87, "ML-DSA-87", ctap.COSEKeyTypeAKP, 2592},
+		{"esp256", ctap.COSEAlgESP256, "ESP256", ctap.COSEKeyTypeEC2, 0},
+		{"ed25519", ctap.COSEAlgEd25519, "Ed25519", ctap.COSEKeyTypeOKP, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rpID := tc.name + ".pqc.example"
+			cdh := sha256.Sum256([]byte("pqc-reg-" + tc.name))
+			mc, err := client.MakeCredential(ctx, ctap.MakeCredentialRequest{
+				ClientDataHash:               cdh[:],
+				RP:                           ctap.RelyingParty{ID: rpID, Name: rpID},
+				User:                         ctap.UserEntity{ID: []byte("u-" + tc.name), Name: tc.name},
+				PubKeyCredParams:             []ctap.PubKeyCredParam{{Type: "public-key", Alg: tc.alg}},
+				Options:                      map[string]bool{"rk": true},
+				AttestationFormatsPreference: []string{"compound", "packed"},
+			})
+			if err != nil {
+				t.Fatalf("MakeCredential(%s): %v", tc.name, err)
+			}
+			if mc.Format != "compound" || len(mc.CompoundAttStmt) != 2 {
+				t.Fatalf("expected compound attestation with 2 sub-statements, got fmt=%q sub=%d", mc.Format, len(mc.CompoundAttStmt))
+			}
+
+			ad, err := ctap.ParseAuthData(mc.AuthData)
+			if err != nil || ad.CredentialPublicKey == nil {
+				t.Fatalf("ParseAuthData: %v", err)
+			}
+			pk := ad.CredentialPublicKey
+			if pk.Algorithm != tc.alg || pk.AlgorithmName() != tc.wantName || pk.KeyType != tc.wantKty {
+				t.Fatalf("COSEKey = (kty=%d alg=%d %q), want (kty=%d alg=%d %q)",
+					pk.KeyType, pk.Algorithm, pk.AlgorithmName(),
+					tc.wantKty, tc.alg, tc.wantName)
+			}
+			if tc.wantPKLen > 0 && len(pk.Pub) != tc.wantPKLen {
+				t.Fatalf("AKP pub len = %d, want %d", len(pk.Pub), tc.wantPKLen)
+			}
+			if _, err := pk.CryptoPublicKey(); err != nil {
+				t.Fatalf("CryptoPublicKey(%s): %v", tc.name, err)
+			}
+
+			// Request an assertion and cryptographically verify the real signature!
+			assertCDH := sha256.Sum256([]byte("pqc-assert-" + tc.name))
+			asserts, err := client.GetAssertion(ctx, ctap.GetAssertionRequest{
+				RPID:           rpID,
+				ClientDataHash: assertCDH[:],
+			})
+			if err != nil || len(asserts) != 1 {
+				t.Fatalf("GetAssertion(%s) = (%d, %v)", tc.name, len(asserts), err)
+			}
+			signed := append(bytes.Clone(asserts[0].AuthData), assertCDH[:]...)
+			if err := pk.Verify(signed, asserts[0].Signature); err != nil {
+				t.Fatalf("Verify(%s) failed: %v", tc.name, err)
+			}
+		})
+	}
+
+	// Verify ParseCOSEAlg round-trip for PQC and RFC 9864 names.
+	for name, want := range map[string]int{
+		"mldsa44":   ctap.COSEAlgMLDSA44,
+		"ML-DSA-65": ctap.COSEAlgMLDSA65,
+		"ml-dsa-87": ctap.COSEAlgMLDSA87,
+		"esp256":    ctap.COSEAlgESP256,
+		"ed25519":   ctap.COSEAlgEd25519,
+	} {
+		got, err := ctap.ParseCOSEAlg(name)
+		if err != nil || got != want {
+			t.Fatalf("ParseCOSEAlg(%q) = (%d, %v), want %d", name, got, err, want)
+		}
+	}
+}
