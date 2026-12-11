@@ -64,12 +64,12 @@ func TestAllCTAPVersionsOverHIDAndNFC(t *testing.T) {
 				t.Fatalf("U2FAuthenticate = (%+v, %v)", authResp, err)
 			}
 
-			// CTAP 2.0 / 2.1 / 2.2 GetInfo
+			// CTAP 2.0 / 2.1 / 2.3 GetInfo
 			info, err := client.GetInfo(ctx)
 			if err != nil {
 				t.Fatalf("GetInfo: %v", err)
 			}
-			if !info.SupportsCTAP1() || !info.SupportsCTAP20() || !info.SupportsCTAP21() || !info.SupportsCTAP22() {
+			if !info.SupportsCTAP1() || !info.SupportsCTAP20() || !info.SupportsCTAP21() || !info.SupportsCTAP23() {
 				t.Fatalf("expected all CTAP versions supported, got %v", info.Versions)
 			}
 			if desc.Transport == ctap.TransportHID && keepAlives == 0 {
@@ -164,7 +164,7 @@ func TestAllCTAPVersionsOverHIDAndNFC(t *testing.T) {
 				t.Fatalf("GetLargeBlobs mismatch: len=%d err=%v", len(gotBlob), err)
 			}
 
-			// CTAP 2.1 / 2.2 Authenticator Config
+			// CTAP 2.1 / 2.3 Authenticator Config
 			if err := client.EnableEnterpriseAttestation(ctx, tok); err != nil {
 				t.Fatalf("EnableEnterpriseAttestation: %v", err)
 			}
@@ -174,11 +174,194 @@ func TestAllCTAPVersionsOverHIDAndNFC(t *testing.T) {
 			if err := client.SetPINComplexityPolicy(ctx, tok, 6, true, true); err != nil {
 				t.Fatalf("SetPINComplexityPolicy: %v", err)
 			}
+			if err := client.EnableLongTouchForReset(ctx, tok); err != nil {
+				t.Fatalf("EnableLongTouchForReset: %v", err)
+			}
 			info2, err := client.GetInfo(ctx)
-			if err != nil || !info2.Options["ep"] || !info2.Options["alwaysUv"] || info2.MinPINLength != 6 || info2.PINComplexityPolicy == nil || !*info2.PINComplexityPolicy {
-				t.Fatalf("unexpected info after CTAP 2.1/2.2 config: %+v", info2)
+			if err != nil || !info2.Options["ep"] || !info2.Options["alwaysUv"] || info2.MinPINLength != 6 ||
+				info2.PINComplexityPolicy == nil || !*info2.PINComplexityPolicy || !info2.LongTouchForReset {
+				t.Fatalf("unexpected info after CTAP 2.1/2.3 config: %+v", info2)
 			}
 		})
+	}
+}
+
+func TestCTAP23Features(t *testing.T) {
+	ctx := context.Background()
+	auth := ctaptest.New()
+	hidSvc := hidtest.Use(t)
+	hidSvc.AddDevice(hid.DeviceInfo{
+		Path:      "/dev/hidraw-ctap23",
+		UsagePage: hid.UsagePageFIDO,
+		Usage:     hid.UsageFIDO,
+		Product:   "CTAP 2.3 YubiKey 5.8",
+	}, auth.HIDHandler())
+
+	dev, err := hid.Open("/dev/hidraw-ctap23")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := ctap.OpenHID(ctx, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ctap.New(tr)
+	defer func() { _ = client.Close() }()
+
+	// 1. Verify CTAP 2.3 GetInfo fields.
+	info1, err := client.GetInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info1.SupportsCTAP23() || !info1.SupportsPersistentAuthToken() {
+		t.Fatalf("expected CTAP 2.3 + PPUAT support: %+v", info1)
+	}
+	if !info1.SupportsConfigCommand(ctap.ConfigCmdEnableLongTouchForReset) {
+		t.Fatalf("expected enableLongTouchForReset in authenticatorConfigCommands: %v", info1.AuthenticatorConfigCommands)
+	}
+	if info1.PINComplexityPolicyURLString() != "https://yubi.co/pin" {
+		t.Fatalf("PINComplexityPolicyURLString = %q", info1.PINComplexityPolicyURLString())
+	}
+
+	// 2. Acquire Persistent PIN/UV Auth Token (PPUAT) with PCMR permission (0x40).
+	if err := client.SetPIN(ctx, []byte("123456")); err != nil {
+		t.Fatal(err)
+	}
+	ppuat, err := client.GetPersistentPINToken(ctx, []byte("123456"))
+	if err != nil {
+		t.Fatalf("GetPersistentPINToken: %v", err)
+	}
+	defer ppuat.Clear()
+
+	// Wrap raw PPUAT bytes to verify persistence across sessions.
+	reused := ctap.NewPersistentPINToken(ppuat.Token)
+	defer reused.Clear()
+
+	// Decrypt encIdentifier & encCredStoreState across two GetInfo calls:
+	// raw ciphertexts rotate IVs, while decrypted values remain stable!
+	info2, err := client.GetInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(info1.EncIdentifier, info2.EncIdentifier) {
+		t.Fatalf("expected encIdentifier IV to rotate on each GetInfo")
+	}
+	id1, err := info1.DecryptIdentifier(reused.Token)
+	if err != nil {
+		t.Fatalf("DecryptIdentifier(1): %v", err)
+	}
+	id2, err := reused.DecryptIdentifier(info2.EncIdentifier)
+	if err != nil {
+		t.Fatalf("DecryptIdentifier(2): %v", err)
+	}
+	if !bytes.Equal(id1, id2) || len(id1) != 16 {
+		t.Fatalf("decrypted device identifier mismatch: %x vs %x", id1, id2)
+	}
+
+	st1, err := info1.DecryptCredStoreState(reused.Token)
+	if err != nil {
+		t.Fatalf("DecryptCredStoreState(1): %v", err)
+	}
+	st2, err := reused.DecryptCredStoreState(info2.EncCredStoreState)
+	if err != nil {
+		t.Fatalf("DecryptCredStoreState(2): %v", err)
+	}
+	if !bytes.Equal(st1, st2) {
+		t.Fatalf("credStoreState changed without credential mutation: %x vs %x", st1, st2)
+	}
+
+	// Read-only credential management works with PPUAT, while writes are rejected with 0x40!
+	meta, err := client.CredentialMetadata(ctx, reused)
+	if err != nil || meta.ExistingResidentCredentials != 1 {
+		t.Fatalf("CredentialMetadata with PPUAT = (%+v, %v)", meta, err)
+	}
+	creds, err := client.ListCredentials(ctx, reused)
+	if err != nil || len(creds) != 1 {
+		t.Fatalf("ListCredentials with PPUAT = (%d, %v)", len(creds), err)
+	}
+	if err := client.DeleteCredential(ctx, reused, creds[0].CredentialID.ID); err != ctap.StatusError(ctap.StatusUnauthorizedPermission) {
+		t.Fatalf("DeleteCredential with PPUAT = %v, want StatusUnauthorizedPermission", err)
+	}
+
+	// 3. MakeCredential with CTAP 2.3 attestationFormatsPreference, hmac-secret-mc (2 salts),
+	// thirdPartyPayment, and pinComplexityPolicy!
+	cdh := sha256.Sum256([]byte(`{"type":"webauthn.create","ctap":"2.3"}`))
+	salt1 := sha256.Sum256([]byte("vault-key-v1"))
+	salt2 := sha256.Sum256([]byte("vault-key-v2"))
+	mc, err := client.MakeCredential(ctx, ctap.MakeCredentialRequest{
+		ClientDataHash:               cdh[:],
+		RP:                           ctap.RelyingParty{ID: "pay.example", Name: "Pay Example"},
+		User:                         ctap.UserEntity{ID: []byte("uid-pay"), Name: "carol", DisplayName: "Carol"},
+		Options:                      map[string]bool{"rk": true},
+		AttestationFormatsPreference: []string{"fido-u2f", "packed"},
+		Extensions: map[string]any{
+			"thirdPartyPayment":   true,
+			"pinComplexityPolicy": true,
+		},
+		HMACSecret: &ctap.HMACSecretInput{Salt1: salt1[:], Salt2: salt2[:]},
+	})
+	if err != nil {
+		t.Fatalf("MakeCredential(CTAP 2.3): %v", err)
+	}
+	defer mc.HMACSecret.Clear()
+	if mc.Format != "fido-u2f" {
+		t.Fatalf("AttestationFormatsPreference ignored: fmt=%q, want fido-u2f", mc.Format)
+	}
+	if mc.HMACSecret == nil || len(mc.HMACSecret.Output1) != 32 || len(mc.HMACSecret.Output2) != 32 {
+		t.Fatalf("expected 2x32-byte hmac-secret-mc outputs, got %+v", mc.HMACSecret)
+	}
+	ad, err := ctap.ParseAuthData(mc.AuthData)
+	if err != nil {
+		t.Fatalf("ParseAuthData: %v", err)
+	}
+	if ad.CredentialPublicKey == nil {
+		t.Fatalf("expected parsed COSE public key in authData")
+	}
+	if tpp, _ := ad.Extensions["thirdPartyPayment"].(bool); !tpp {
+		t.Fatalf("expected thirdPartyPayment=true in authData extensions: %+v", ad.Extensions)
+	}
+
+	// Verify credStoreState changed after credential creation!
+	info3, err := client.GetInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st3, err := info3.DecryptCredStoreState(reused.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(st1, st3) {
+		t.Fatalf("expected credStoreState to change after MakeCredential")
+	}
+
+	// Verify thirdPartyPayment flag is reflected in credential enumeration via PPUAT!
+	creds2, err := client.ListCredentials(ctx, reused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTPP := false
+	for _, cr := range creds2 {
+		if cr.RP.ID == "pay.example" && cr.ThirdPartyPayment {
+			foundTPP = true
+		}
+	}
+	if !foundTPP {
+		t.Fatalf("expected thirdPartyPayment=true in ListCredentials for pay.example")
+	}
+
+	// 4. GetAssertion with hmac-secret returns the EXACT SAME PRF outputs as hmac-secret-mc!
+	asserts, err := client.GetAssertion(ctx, ctap.GetAssertionRequest{
+		RPID:           "pay.example",
+		ClientDataHash: cdh[:],
+		HMACSecret:     &ctap.HMACSecretInput{Salt1: salt1[:], Salt2: salt2[:]},
+	})
+	if err != nil || len(asserts) != 1 || asserts[0].HMACSecret == nil {
+		t.Fatalf("GetAssertion(hmac-secret) = (%+v, %v)", asserts, err)
+	}
+	defer asserts[0].HMACSecret.Clear()
+	if !bytes.Equal(asserts[0].HMACSecret.Output1, mc.HMACSecret.Output1) ||
+		!bytes.Equal(asserts[0].HMACSecret.Output2, mc.HMACSecret.Output2) {
+		t.Fatalf("hmac-secret output mismatch between MakeCredential (hmac-secret-mc) and GetAssertion")
 	}
 }
 

@@ -14,21 +14,29 @@ import (
 	"fmt"
 )
 
-// CTAP 2.1 / 2.2 PIN/UV Auth Token permission flags (§6.5.5.7).
+// CTAP 2.1 / 2.2 / 2.3 PIN/UV Auth Token permission flags (§6.5.5.7).
 const (
-	PermMakeCredential       uint8 = 0x01
-	PermGetAssertion         uint8 = 0x02
-	PermCredentialManagement uint8 = 0x04
-	PermBioEnrollment        uint8 = 0x08
-	PermLargeBlobWrite       uint8 = 0x10
-	PermAuthenticatorConfig  uint8 = 0x20
+	PermMakeCredential             uint8 = 0x01 // mc
+	PermGetAssertion               uint8 = 0x02 // ga
+	PermCredentialManagement       uint8 = 0x04 // cm
+	PermBioEnrollment              uint8 = 0x08 // be
+	PermLargeBlobWrite             uint8 = 0x10 // lbw
+	PermAuthenticatorConfig        uint8 = 0x20 // acfg
+	PermPersistentCredMgmtReadOnly uint8 = 0x40 // pcmr (CTAP 2.2/2.3 PPUAT)
 )
 
-// PINToken holds a decrypted CTAP2 pinUvAuthToken and its protocol version (1 or 2).
-// Call Clear when done to zero token material in memory.
+// PINToken holds a decrypted CTAP2 pinUvAuthToken (or persistent PPUAT) and
+// its protocol version (1 or 2). Call Clear when done to zero token material.
 type PINToken struct {
 	Protocol uint
 	Token    []byte
+}
+
+// NewPersistentPINToken wraps raw Persistent PIN/UV Auth Token (PPUAT) bytes
+// obtained previously via [Client.GetPersistentPINToken] or [Client.GetPersistentUVToken]
+// for read-only credential management and metadata decryption (PIN Protocol 2).
+func NewPersistentPINToken(raw []byte) *PINToken {
+	return &PINToken{Protocol: 2, Token: bytes.Clone(raw)}
 }
 
 // Clear zeroes the token bytes in memory.
@@ -47,6 +55,41 @@ func (t *PINToken) Authenticate(msg []byte) []byte {
 		return sum[:16]
 	}
 	return sum
+}
+
+// DecryptIdentifier decrypts authenticatorGetInfo's encIdentifier (0x19) using
+// this Persistent PIN/UV Auth Token per CTAP 2.3 §6.4.
+func (t *PINToken) DecryptIdentifier(encIdentifier []byte) ([]byte, error) {
+	return decryptPPUATField(t.Token, encIdentifier, "encIdentifier")
+}
+
+// DecryptCredStoreState decrypts authenticatorGetInfo's encCredStoreState (0x1E)
+// using this Persistent PIN/UV Auth Token per CTAP 2.3 §6.4.
+func (t *PINToken) DecryptCredStoreState(encCredStoreState []byte) ([]byte, error) {
+	return decryptPPUATField(t.Token, encCredStoreState, "encCredStoreState")
+}
+
+func decryptPPUATField(ppuat, ciphertext []byte, info string) ([]byte, error) {
+	if len(ppuat) == 0 {
+		return nil, errors.New("ctap: empty PPUAT")
+	}
+	if len(ciphertext) != 2*aes.BlockSize {
+		return nil, fmt.Errorf("ctap: invalid %s length %d (want 32)", info, len(ciphertext))
+	}
+	salt := make([]byte, 32)
+	key, err := hkdf.Key(sha256.New, ppuat, salt, info, 16)
+	if err != nil {
+		return nil, fmt.Errorf("ctap: HKDF(%s): %w", info, err)
+	}
+	defer clear(key)
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	plain := make([]byte, aes.BlockSize)
+	cipher.NewCBCDecrypter(block, ciphertext[:aes.BlockSize]).CryptBlocks(plain, ciphertext[aes.BlockSize:])
+	return plain, nil
 }
 
 // GetPINRetries queries remaining PIN retry attempts (clientPIN subcommand 0x01).
@@ -231,6 +274,38 @@ func (c *Client) GetUVToken(ctx context.Context, permissions uint8, rpID string)
 		return nil, err
 	}
 	return &PINToken{Protocol: sess.protocol, Token: tok}, nil
+}
+
+// GetPersistentPINToken acquires a CTAP 2.2/2.3 Persistent PIN/UV Auth Token
+// (PPUAT) using pin with the read-only credential management permission
+// ([PermPersistentCredMgmtReadOnly], 0x40) over PIN/UV Auth Protocol Two.
+//
+// The returned token persists across power cycles until the authenticator is
+// reset or the PIN is changed, and can be used for read-only credential
+// enumeration as well as decrypting encIdentifier and encCredStoreState.
+func (c *Client) GetPersistentPINToken(ctx context.Context, pin []byte) (*PINToken, error) {
+	info, err := c.info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !info.SupportsPersistentAuthToken() || info.PreferredPinProtocol() != 2 {
+		return nil, ErrUnsupported
+	}
+	return c.GetPINToken(ctx, pin, PermPersistentCredMgmtReadOnly, "")
+}
+
+// GetPersistentUVToken acquires a CTAP 2.2/2.3 Persistent PIN/UV Auth Token
+// (PPUAT) using built-in user verification (e.g. fingerprint touch) with
+// [PermPersistentCredMgmtReadOnly] (0x40) over PIN/UV Auth Protocol Two.
+func (c *Client) GetPersistentUVToken(ctx context.Context) (*PINToken, error) {
+	info, err := c.info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !info.SupportsPersistentAuthToken() || info.PreferredPinProtocol() != 2 {
+		return nil, ErrUnsupported
+	}
+	return c.GetUVToken(ctx, PermPersistentCredMgmtReadOnly, "")
 }
 
 func (c *Client) validatePINLength(ctx context.Context, pin []byte) error {

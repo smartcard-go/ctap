@@ -1,6 +1,6 @@
 // Package ctap implements FIDO CTAP1 (U2F), CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1,
-// and CTAP 2.2 over both USB CTAPHID (github.com/smartcard-go/hid) and
-// ISO/IEC 7816-4 NFC/CCID (github.com/smartcard-go/iso7816 + pcsc).
+// CTAP 2.2, and CTAP 2.3 over both USB CTAPHID (github.com/smartcard-go/hid)
+// and ISO/IEC 7816-4 NFC/CCID (github.com/smartcard-go/iso7816 + pcsc).
 package ctap
 
 import (
@@ -16,12 +16,15 @@ import (
 var FIDO2AID = []byte{0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01}
 
 // Canonical CTAP version identifiers reported in authenticatorGetInfo.versions.
+// Per CTAP 2.3 §6.4, no FIDO_2_2 version string was defined by the FIDO Alliance;
+// CTAP 2.3 authenticators advertise FIDO_2_3.
 const (
-	VersionU2FV2      = "U2F_V2"
-	VersionFIDO20     = "FIDO_2_0"
-	VersionFIDO21Pre  = "FIDO_2_1_PRE"
-	VersionFIDO21     = "FIDO_2_1"
-	VersionFIDO22     = "FIDO_2_2"
+	VersionU2FV2     = "U2F_V2"
+	VersionFIDO20    = "FIDO_2_0"
+	VersionFIDO21Pre = "FIDO_2_1_PRE"
+	VersionFIDO21    = "FIDO_2_1"
+	VersionFIDO22    = "FIDO_2_2" // Deprecated: CTAP 2.3 §6.4 defines FIDO_2_3 (not FIDO_2_2).
+	VersionFIDO23    = "FIDO_2_3"
 )
 
 // CTAP2 command bytes (CTAP 2.0, 2.1, 2.1-PRE, and 2.2).
@@ -114,6 +117,8 @@ func (s StatusError) Error() string {
 		return "ctap: large blob storage full (0x18)"
 	case StatusCredentialExcluded:
 		return "ctap: credential excluded (0x19)"
+	case StatusInvalidCredential:
+		return "ctap: invalid credential (0x22)"
 	case StatusUnsupportedAlgorithm:
 		return "ctap: unsupported algorithm (0x26)"
 	case StatusOperationDenied:
@@ -122,6 +127,8 @@ func (s StatusError) Error() string {
 		return "ctap: key store full (0x28)"
 	case StatusUnsupportedOption:
 		return "ctap: unsupported option (0x2B)"
+	case StatusInvalidOption:
+		return "ctap: invalid option (0x2C)"
 	case StatusKeepAliveCancel:
 		return "ctap: operation canceled (0x2D)"
 	case StatusNoCredentials:
@@ -146,12 +153,18 @@ func (s StatusError) Error() string {
 		return "ctap: PIN policy violation (0x37)"
 	case StatusPINExpired:
 		return "ctap: PIN expired (0x38)"
+	case StatusRequestTooLarge:
+		return "ctap: request too large (0x39)"
+	case StatusActionTimeout:
+		return "ctap: action timeout (0x3A)"
 	case StatusUPRequired:
 		return "ctap: user presence required (0x3B)"
 	case StatusUVBlocked:
 		return "ctap: user verification blocked (0x3C)"
 	case StatusIntegrityFailure:
 		return "ctap: integrity failure (0x3D)"
+	case StatusInvalidSubcommand:
+		return "ctap: invalid subcommand (0x3E)"
 	case StatusUVInvalid:
 		return "ctap: user verification invalid (0x3F)"
 	case StatusUnauthorizedPermission:

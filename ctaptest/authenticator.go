@@ -28,15 +28,17 @@ import (
 )
 
 type storedCred struct {
-	rpID        string
-	rpName      string
-	rpIDHash    []byte
-	userID      []byte
-	userName    string
-	displayName string
-	credID      []byte
-	priv        *ecdsa.PrivateKey
-	signCount   uint32
+	rpID              string
+	rpName            string
+	rpIDHash          []byte
+	userID            []byte
+	userName          string
+	displayName       string
+	credID            []byte
+	priv              *ecdsa.PrivateKey
+	signCount         uint32
+	hmacSecret        []byte
+	thirdPartyPayment bool
 }
 
 type u2fKey struct {
@@ -46,7 +48,7 @@ type u2fKey struct {
 }
 
 // Authenticator is an in-memory FIDO authenticator supporting CTAP 1.0 (U2F),
-// CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.2.
+// CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, CTAP 2.2, and CTAP 2.3.
 type Authenticator struct {
 	mu              sync.Mutex
 	versions        []string
@@ -56,26 +58,32 @@ type Authenticator struct {
 	attCert         *x509.Certificate
 	attKey          *ecdsa.PrivateKey
 
-	pin                 []byte
-	pinRetries          int
-	uvRetries           int
-	minPINLen           uint
-	maxPINLen           uint
-	forcePINChange      bool
-	alwaysUV            bool
-	enterpriseAttest    bool
-	pinComplexity       bool
-	pinToken            []byte
-	pinTokenProto       uint
-	creds               []*storedCred
-	u2fKeys             map[string]*u2fKey
-	bioTemplates        []ctap.BioTemplate
-	nextTemplateID      byte
-	largeBlob           []byte
-	winkCount           int
-	selectCount         int
-	emitKeepAlive       bool
-	usePreviewOpcodes   bool
+	pin               []byte
+	pinRetries        int
+	uvRetries         int
+	uvCountSincePIN   uint
+	minPINLen         uint
+	maxPINLen         uint
+	forcePINChange    bool
+	alwaysUV          bool
+	enterpriseAttest  bool
+	pinComplexity     bool
+	pinComplexityURL  []byte
+	longTouchForReset bool
+	pinToken          []byte
+	pinTokenProto     uint
+	persistentToken   []byte
+	deviceID          [16]byte
+	credStoreState    [16]byte
+	creds             []*storedCred
+	u2fKeys           map[string]*u2fKey
+	bioTemplates      []ctap.BioTemplate
+	nextTemplateID    byte
+	largeBlob         []byte
+	winkCount         int
+	selectCount       int
+	emitKeepAlive     bool
+	usePreviewOpcodes bool
 
 	// Enumeration cursors.
 	enumRPs     []string
@@ -94,7 +102,7 @@ type Authenticator struct {
 	fidoSelected bool
 }
 
-// New returns a virtual CTAP 1.0 / 2.0 / 2.1 / 2.2 authenticator with one
+// New returns a virtual CTAP 1.0 / 2.0 / 2.1 / 2.3 authenticator with one
 // pre-seeded discoverable credential (github.com/alice) and valid empty large-blob storage.
 func New() *Authenticator {
 	ka, _ := ecdh.P256().GenerateKey(rand.Reader)
@@ -116,22 +124,34 @@ func New() *Authenticator {
 	seedKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	rpHash := sha256.Sum256([]byte("github.com"))
 
+	ppuat := make([]byte, 32)
+	_, _ = rand.Read(ppuat)
+	var devID, storeState [16]byte
+	_, _ = rand.Read(devID[:])
+	_, _ = rand.Read(storeState[:])
+	seedHMAC := make([]byte, 32)
+	_, _ = rand.Read(seedHMAC)
+
 	return &Authenticator{
-		versions:        []string{ctap.VersionU2FV2, ctap.VersionFIDO20, ctap.VersionFIDO21Pre, ctap.VersionFIDO21, ctap.VersionFIDO22},
-		aaguid:          []byte{0x2f, 0xc0, 0x57, 0x9f, 0x81, 0x13, 0x47, 0xea, 0xb1, 0x16, 0xbb, 0x5a, 0x8d, 0xb9, 0x20, 0x2a},
-		firmwareVersion: 0x050704,
-		kaKey:           ka,
-		attCert:         attCert,
-		attKey:          attKey,
-		pinRetries:      8,
-		uvRetries:       3,
-		minPINLen:       4,
-		maxPINLen:       63,
-		nextCID:         0x00010001,
-		nextTemplateID:  1,
-		u2fKeys:         map[string]*u2fKey{},
-		largeBlob:       initBlob,
-		emitKeepAlive:   true,
+		versions:         []string{ctap.VersionU2FV2, ctap.VersionFIDO20, ctap.VersionFIDO21Pre, ctap.VersionFIDO21, ctap.VersionFIDO23},
+		aaguid:           []byte{0x2f, 0xc0, 0x57, 0x9f, 0x81, 0x13, 0x47, 0xea, 0xb1, 0x16, 0xbb, 0x5a, 0x8d, 0xb9, 0x20, 0x2a},
+		firmwareVersion:  0x050800,
+		kaKey:            ka,
+		attCert:          attCert,
+		attKey:           attKey,
+		pinRetries:       8,
+		uvRetries:        3,
+		minPINLen:        4,
+		maxPINLen:        63,
+		pinComplexityURL: []byte("https://yubi.co/pin"),
+		persistentToken:  ppuat,
+		deviceID:         devID,
+		credStoreState:   storeState,
+		nextCID:          0x00010001,
+		nextTemplateID:   1,
+		u2fKeys:          map[string]*u2fKey{},
+		largeBlob:        initBlob,
+		emitKeepAlive:    true,
 		creds: []*storedCred{{
 			rpID:        "github.com",
 			rpName:      "GitHub",
@@ -141,6 +161,7 @@ func New() *Authenticator {
 			displayName: "Alice",
 			credID:      []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02},
 			priv:        seedKey,
+			hmacSecret:  seedHMAC,
 		}},
 	}
 }
@@ -155,7 +176,7 @@ func (a *Authenticator) SetVersions(versions ...string) {
 	has21 := false
 	has21Pre := false
 	for _, v := range versions {
-		if v == ctap.VersionFIDO21 || v == ctap.VersionFIDO22 {
+		if v == ctap.VersionFIDO21 || v == ctap.VersionFIDO22 || v == ctap.VersionFIDO23 {
 			has21 = true
 		}
 		if v == ctap.VersionFIDO21Pre {
@@ -172,6 +193,13 @@ func (a *Authenticator) SetFirmwareVersion(fw uint) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.firmwareVersion = fw
+}
+
+// SetLongTouchForReset configures whether GetInfo reports longTouchForReset.
+func (a *Authenticator) SetLongTouchForReset(v bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.longTouchForReset = v
 }
 
 // WinkCount returns how many times CTAPHID_WINK was called.
@@ -410,8 +438,13 @@ func (a *Authenticator) handleCBOR(data []byte) []byte {
 	case ctap.CmdReset:
 		a.pin = nil
 		a.pinRetries = 8
+		a.uvCountSincePIN = 0
 		a.creds = nil
 		a.bioTemplates = nil
+		a.longTouchForReset = false
+		_, _ = rand.Read(a.persistentToken)
+		_, _ = rand.Read(a.deviceID[:])
+		_, _ = rand.Read(a.credStoreState[:])
 		status = ctap.StatusOK
 	case ctap.CmdSelection:
 		a.selectCount++
@@ -442,15 +475,17 @@ func (a *Authenticator) handleCBOR(data []byte) []byte {
 func (a *Authenticator) doGetInfo() (byte, any) {
 	rem := uint(100 - len(a.creds))
 	opts := map[string]bool{
-		"rk":             true,
-		"up":             true,
-		"clientPin":      len(a.pin) > 0,
-		"pinUvAuthToken": true,
-		"alwaysUv":       a.alwaysUV,
-		"authnrCfg":      true,
-		"largeBlobs":     true,
-		"ep":             a.enterpriseAttest,
-		"uv":             len(a.bioTemplates) > 0,
+		"rk":                    true,
+		"up":                    true,
+		"clientPin":             len(a.pin) > 0,
+		"pinUvAuthToken":        true,
+		"persistentUvAuthToken": true,
+		"alwaysUv":              a.alwaysUV,
+		"authnrCfg":             true,
+		"setMinPINLength":       true,
+		"largeBlobs":            true,
+		"ep":                    a.enterpriseAttest,
+		"uv":                    len(a.bioTemplates) > 0,
 	}
 	if a.usePreviewOpcodes {
 		opts["credentialMgmtPreview"] = true
@@ -459,29 +494,45 @@ func (a *Authenticator) doGetInfo() (byte, any) {
 		opts["credMgmt"] = true
 		opts["bioEnroll"] = len(a.bioTemplates) > 0
 	}
-	return ctap.StatusOK, map[int]any{
+	m := map[int]any{
 		1:  a.versions,
-		2:  []string{"credProtect", "hmac-secret", "hmac-secret-mc", "largeBlobKey", "minPinLength"},
+		2:  []string{"credProtect", "hmac-secret", "hmac-secret-mc", "largeBlobKey", "minPinLength", "pinComplexityPolicy", "thirdPartyPayment"},
 		3:  a.aaguid,
 		4:  opts,
 		5:  uint(1200),
 		6:  []uint{2, 1},
 		7:  uint(8),
 		8:  uint(128),
-		9:  []string{"usb", "nfc"},
+		9:  []string{"usb", "nfc", "smart-card"},
 		10: []map[string]any{{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -8}},
 		11: uint(2048),
 		12: a.forcePINChange,
 		13: a.minPINLen,
 		14: a.firmwareVersion,
+		16: uint(16),
 		19: map[string]uint{"FIPS-CMVP-2": 2},
 		20: rem,
-		22: []string{"packed", "fido-u2f"},
-		24: false,
-		26: []string{"usb"},
+		22: []string{"packed", "fido-u2f", "none"},
+		23: a.uvCountSincePIN,
+		24: a.longTouchForReset,
+		26: []string{"usb", "nfc"},
 		27: a.pinComplexity,
+		28: a.pinComplexityURL,
 		29: a.maxPINLen,
+		31: []uint{
+			ctap.ConfigCmdEnableEnterpriseAttestation,
+			ctap.ConfigCmdToggleAlwaysUV,
+			ctap.ConfigCmdSetMinPINLength,
+			ctap.ConfigCmdEnableLongTouchForReset,
+		},
 	}
+	if encID := encryptPPUATField(a.persistentToken, a.deviceID[:], "encIdentifier"); encID != nil {
+		m[25] = encID
+	}
+	if encState := encryptPPUATField(a.persistentToken, a.credStoreState[:], "encCredStoreState"); encState != nil {
+		m[30] = encState
+	}
+	return ctap.StatusOK, m
 }
 
 func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
@@ -502,21 +553,67 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	credID := make([]byte, 16)
 	_, _ = rand.Read(credID)
 
-	a.creds = append(a.creds, &storedCred{
-		rpID:        rpID,
-		rpName:      rpName,
-		rpIDHash:    bytes.Clone(rpHash[:]),
-		userID:      userID,
-		userName:    userName,
-		displayName: displayName,
-		credID:      credID,
-		priv:        priv,
-	})
+	extIn, _ := req[6].(map[any]any)
+	extOut := map[string]any{}
 
-	// Build minimal WebAuthn authenticatorData: rpIdHash(32) || flags(1) || signCount(4) || aaguid(16) || credIdLen(2) || credId.
+	var hmacKey []byte
+	if v, ok := extIn["hmac-secret"].(bool); ok && v {
+		hmacKey = make([]byte, 32)
+		_, _ = rand.Read(hmacKey)
+		extOut["hmac-secret"] = true
+	}
+	if mcParam, ok := extIn["hmac-secret-mc"].(map[any]any); ok {
+		hmacKey = make([]byte, 32)
+		_, _ = rand.Read(hmacKey)
+		encOut, status := a.evalHMACSecret(hmacKey, mcParam)
+		if status != ctap.StatusOK {
+			return status, nil
+		}
+		extOut["hmac-secret-mc"] = encOut
+	}
+	thirdPartyPayment := false
+	if v, ok := extIn["thirdPartyPayment"].(bool); ok && v {
+		thirdPartyPayment = true
+		extOut["thirdPartyPayment"] = true
+	}
+	if v, ok := extIn["pinComplexityPolicy"].(bool); ok && v {
+		extOut["pinComplexityPolicy"] = a.pinComplexity
+	}
+
+	a.creds = append(a.creds, &storedCred{
+		rpID:              rpID,
+		rpName:            rpName,
+		rpIDHash:          bytes.Clone(rpHash[:]),
+		userID:            userID,
+		userName:          userName,
+		displayName:       displayName,
+		credID:            credID,
+		priv:              priv,
+		hmacSecret:        hmacKey,
+		thirdPartyPayment: thirdPartyPayment,
+	})
+	_, _ = rand.Read(a.credStoreState[:])
+
+	// Pick attestation format honoring CTAP 2.2/2.3 attestationFormatsPreference (0x0B).
+	attFmt := "packed"
+	if prefRaw, ok := req[11].([]any); ok && len(prefRaw) > 0 {
+		for _, item := range prefRaw {
+			s, _ := item.(string)
+			if s == "packed" || s == "fido-u2f" || s == "none" {
+				attFmt = s
+				break
+			}
+		}
+	}
+
+	flags := ctap.FlagUP | ctap.FlagAT
+	if len(extOut) > 0 {
+		flags |= ctap.FlagED
+	}
+
 	var authData bytes.Buffer
 	authData.Write(rpHash[:])
-	authData.WriteByte(0x41) // UP | AT
+	authData.WriteByte(flags)
 	authData.Write([]byte{0, 0, 0, 1})
 	authData.Write(a.aaguid)
 	var l [2]byte
@@ -524,8 +621,26 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	authData.Write(l[:])
 	authData.Write(credID)
 
+	x := make([]byte, 32)
+	y := make([]byte, 32)
+	priv.PublicKey.X.FillBytes(x)
+	priv.PublicKey.Y.FillBytes(y)
+	coseKeyBytes, _ := cbor.Marshal(map[int]any{
+		1:  ctap.COSEKeyTypeEC2,
+		3:  -7,
+		-1: ctap.COSECurveP256,
+		-2: x,
+		-3: y,
+	})
+	authData.Write(coseKeyBytes)
+
+	if len(extOut) > 0 {
+		extBytes, _ := cbor.Marshal(extOut)
+		authData.Write(extBytes)
+	}
+
 	return ctap.StatusOK, map[int]any{
-		1: "none",
+		1: attFmt,
 		2: authData.Bytes(),
 		3: map[string]any{},
 	}
@@ -550,12 +665,35 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 		return ctap.StatusNoCredentials, nil
 	}
 	matched.signCount++
+
+	extIn, _ := req[4].(map[any]any)
+	extOut := map[string]any{}
+	if hsParam, ok := extIn["hmac-secret"].(map[any]any); ok {
+		if len(matched.hmacSecret) == 0 {
+			return ctap.StatusInvalidOption, nil
+		}
+		encOut, status := a.evalHMACSecret(matched.hmacSecret, hsParam)
+		if status != ctap.StatusOK {
+			return status, nil
+		}
+		extOut["hmac-secret"] = encOut
+	}
+
+	flags := ctap.FlagUP
+	if len(extOut) > 0 {
+		flags |= ctap.FlagED
+	}
+
 	var authData bytes.Buffer
 	authData.Write(matched.rpIDHash)
-	authData.WriteByte(0x01) // UP
+	authData.WriteByte(flags)
 	var ctr [4]byte
 	binary.BigEndian.PutUint32(ctr[:], matched.signCount)
 	authData.Write(ctr[:])
+	if len(extOut) > 0 {
+		extBytes, _ := cbor.Marshal(extOut)
+		authData.Write(extBytes)
+	}
 
 	h := sha256.New()
 	h.Write(authData.Bytes())
@@ -665,6 +803,13 @@ func (a *Authenticator) doClientPIN(payload []byte) (byte, any) {
 			return ctap.StatusPINInvalid, nil
 		}
 		a.pinRetries = 8
+		a.uvCountSincePIN = 0
+		if subCmd == 0x09 && asUint(req[9]) == uint(ctap.PermPersistentCredMgmtReadOnly) {
+			if proto != 2 {
+				return ctap.StatusInvalidParameter, nil
+			}
+			return ctap.StatusOK, map[int]any{2: encAES(proto, ak, a.persistentToken)}
+		}
 		tok := make([]byte, 32)
 		_, _ = rand.Read(tok)
 		a.pinToken = tok
@@ -676,6 +821,13 @@ func (a *Authenticator) doClientPIN(payload []byte) (byte, any) {
 		if !ok {
 			return ctap.StatusInvalidParameter, nil
 		}
+		a.uvCountSincePIN++
+		if asUint(req[9]) == uint(ctap.PermPersistentCredMgmtReadOnly) {
+			if proto != 2 {
+				return ctap.StatusInvalidParameter, nil
+			}
+			return ctap.StatusOK, map[int]any{2: encAES(proto, ak, a.persistentToken)}
+		}
 		tok := make([]byte, 32)
 		_, _ = rand.Read(tok)
 		a.pinToken = tok
@@ -685,6 +837,33 @@ func (a *Authenticator) doClientPIN(payload []byte) (byte, any) {
 	return ctap.StatusUnsupportedOption, nil
 }
 
+func (a *Authenticator) checkCredMgmtAuth(req map[int]any, subCmd byte, writeOp bool) byte {
+	proto := asUint(req[3])
+	gotMAC := asBytes(req[4])
+	if len(gotMAC) == 0 {
+		return ctap.StatusPINRequired
+	}
+	msg := []byte{subCmd}
+	if subParams, ok := req[2]; ok && subParams != nil {
+		encMode, _ := cbor.CTAP2EncOptions().EncMode()
+		b, err := encMode.Marshal(subParams)
+		if err != nil {
+			return ctap.StatusInvalidCBOR
+		}
+		msg = append(msg, b...)
+	}
+	if checkMAC(proto, a.pinToken, msg, gotMAC) {
+		return ctap.StatusOK
+	}
+	if proto == 2 && checkMAC(2, a.persistentToken, msg, gotMAC) {
+		if writeOp {
+			return ctap.StatusUnauthorizedPermission
+		}
+		return ctap.StatusOK
+	}
+	return ctap.StatusPINAuthInvalid
+}
+
 func (a *Authenticator) doCredMgmt(payload []byte) (byte, any) {
 	var req map[int]any
 	if err := cbor.Unmarshal(payload, &req); err != nil {
@@ -692,8 +871,14 @@ func (a *Authenticator) doCredMgmt(payload []byte) (byte, any) {
 	}
 	switch asUint(req[1]) {
 	case 0x01:
+		if st := a.checkCredMgmtAuth(req, 0x01, false); st != ctap.StatusOK {
+			return st, nil
+		}
 		return ctap.StatusOK, map[int]any{1: uint(len(a.creds)), 2: uint(100 - len(a.creds))}
 	case 0x02:
+		if st := a.checkCredMgmtAuth(req, 0x02, false); st != ctap.StatusOK {
+			return st, nil
+		}
 		seen := map[string]bool{}
 		a.enumRPs = nil
 		for _, cr := range a.creds {
@@ -715,6 +900,9 @@ func (a *Authenticator) doCredMgmt(payload []byte) (byte, any) {
 		a.enumRPIdx++
 		return ctap.StatusOK, a.rpEntry(rp, false)
 	case 0x04:
+		if st := a.checkCredMgmtAuth(req, 0x04, false); st != ctap.StatusOK {
+			return st, nil
+		}
 		sub, _ := req[2].(map[any]any)
 		rpHash := asBytes(sub[uint64(1)])
 		a.enumCreds = nil
@@ -736,17 +924,24 @@ func (a *Authenticator) doCredMgmt(payload []byte) (byte, any) {
 		a.enumCredIdx++
 		return ctap.StatusOK, credEntry(cr, 0, false)
 	case 0x06: // deleteCredential
+		if st := a.checkCredMgmtAuth(req, 0x06, true); st != ctap.StatusOK {
+			return st, nil
+		}
 		sub, _ := req[2].(map[any]any)
 		desc, _ := sub[uint64(2)].(map[any]any)
 		id := asBytes(desc["id"])
 		for i, cr := range a.creds {
 			if bytes.Equal(cr.credID, id) {
 				a.creds = append(a.creds[:i], a.creds[i+1:]...)
+				_, _ = rand.Read(a.credStoreState[:])
 				return ctap.StatusOK, nil
 			}
 		}
 		return ctap.StatusNoCredentials, nil
 	case 0x07: // updateUserInformation
+		if st := a.checkCredMgmtAuth(req, 0x07, true); st != ctap.StatusOK {
+			return st, nil
+		}
 		sub, _ := req[2].(map[any]any)
 		desc, _ := sub[uint64(2)].(map[any]any)
 		user, _ := sub[uint64(3)].(map[any]any)
@@ -759,6 +954,7 @@ func (a *Authenticator) doCredMgmt(payload []byte) (byte, any) {
 				if dn, ok := user["displayName"].(string); ok {
 					cr.displayName = dn
 				}
+				_, _ = rand.Read(a.credStoreState[:])
 				return ctap.StatusOK, nil
 			}
 		}
@@ -842,10 +1038,13 @@ func (a *Authenticator) doConfig(payload []byte) (byte, any) {
 		return ctap.StatusInvalidCBOR, nil
 	}
 	switch asUint(req[1]) {
-	case 0x01: // enableEnterpriseAttestation
+	case ctap.ConfigCmdEnableEnterpriseAttestation:
 		a.enterpriseAttest = true
 		return ctap.StatusOK, nil
-	case 0x02: // setMinPINLength
+	case ctap.ConfigCmdToggleAlwaysUV:
+		a.alwaysUV = !a.alwaysUV
+		return ctap.StatusOK, nil
+	case ctap.ConfigCmdSetMinPINLength:
 		if sub, ok := req[2].(map[any]any); ok {
 			if v, ok := sub[uint64(1)]; ok {
 				a.minPINLen = asUint(v)
@@ -858,11 +1057,58 @@ func (a *Authenticator) doConfig(payload []byte) (byte, any) {
 			}
 		}
 		return ctap.StatusOK, nil
-	case 0x03: // toggleAlwaysUv
-		a.alwaysUV = !a.alwaysUV
+	case ctap.ConfigCmdEnableLongTouchForReset:
+		a.longTouchForReset = true
 		return ctap.StatusOK, nil
 	}
 	return ctap.StatusInvalidSubcommand, nil
+}
+
+func (a *Authenticator) evalHMACSecret(credSecret []byte, param map[any]any) ([]byte, byte) {
+	proto := asUint(param[uint64(4)])
+	if proto == 0 {
+		proto = 1
+	}
+	hk, ak, ok := deriveKeys(a.kaKey, proto, param[uint64(1)])
+	if !ok {
+		return nil, ctap.StatusInvalidParameter
+	}
+	saltEnc := asBytes(param[uint64(2)])
+	saltAuth := asBytes(param[uint64(3)])
+	if !checkMAC(proto, hk, saltEnc, saltAuth) {
+		return nil, ctap.StatusPINAuthInvalid
+	}
+	salts, ok := decAES(proto, ak, saltEnc)
+	if !ok || (len(salts) != 32 && len(salts) != 64) {
+		return nil, ctap.StatusInvalidLength
+	}
+	var out []byte
+	for off := 0; off < len(salts); off += 32 {
+		m := hmac.New(sha256.New, credSecret)
+		m.Write(salts[off : off+32])
+		out = append(out, m.Sum(nil)...)
+	}
+	return encAES(proto, ak, out), ctap.StatusOK
+}
+
+func encryptPPUATField(ppuat, plain16 []byte, info string) []byte {
+	if len(ppuat) == 0 || len(plain16) != aes.BlockSize {
+		return nil
+	}
+	salt := make([]byte, 32)
+	key, err := hkdf.Key(sha256.New, ppuat, salt, info, 16)
+	if err != nil {
+		return nil
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil
+	}
+	iv := make([]byte, aes.BlockSize)
+	_, _ = rand.Read(iv)
+	ct := make([]byte, aes.BlockSize)
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, plain16)
+	return append(iv, ct...)
 }
 
 func (a *Authenticator) rpEntry(rpID string, withTotal bool) map[int]any {
@@ -899,6 +1145,9 @@ func credEntry(cr *storedCred, total uint, withTotal bool) map[int]any {
 			-2: x,
 			-3: y,
 		}
+	}
+	if cr.thirdPartyPayment {
+		m[12] = true
 	}
 	if withTotal {
 		m[9] = total
