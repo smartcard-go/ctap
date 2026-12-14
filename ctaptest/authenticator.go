@@ -729,6 +729,7 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 		displayName:       displayName,
 		credID:            credID,
 		alg:               alg,
+		signCount:         1,
 		hmacSecret:        hmacKey,
 		credProtect:       credProtect,
 		largeBlobKey:      largeBlobKey,
