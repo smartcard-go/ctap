@@ -754,6 +754,16 @@ func (a *Authenticator) doMakeCredential(payload []byte) (byte, any) {
 	}
 
 	flags := ctap.FlagUP | ctap.FlagAT
+	if pinAuth := asBytes(req[8]); len(pinAuth) > 0 {
+		proto := asUint(req[9])
+		if proto == 0 {
+			proto = a.pinTokenProto
+		}
+		if !checkMAC(proto, a.pinToken, clientDataHash, pinAuth) {
+			return ctap.StatusPINAuthInvalid, nil
+		}
+		flags |= ctap.FlagUV
+	}
 	if len(extOut) > 0 {
 		flags |= ctap.FlagED
 	}
@@ -884,6 +894,16 @@ func (a *Authenticator) doGetAssertion(payload []byte) (byte, any) {
 	}
 
 	flags := ctap.FlagUP
+	if pinAuth := asBytes(req[6]); len(pinAuth) > 0 {
+		proto := asUint(req[7])
+		if proto == 0 {
+			proto = a.pinTokenProto
+		}
+		if !checkMAC(proto, a.pinToken, clientDataHash, pinAuth) {
+			return ctap.StatusPINAuthInvalid, nil
+		}
+		flags |= ctap.FlagUV
+	}
 	if len(extOut) > 0 {
 		flags |= ctap.FlagED
 	}
